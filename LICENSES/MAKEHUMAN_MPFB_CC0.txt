@@ -1,0 +1,42 @@
+MakeHuman / MPFB2 Base Assets — Creative Commons CC0 1.0 Universal
+
+Source repository:
+  https://github.com/makehumancommunity/mpfb2
+
+Applicable files derived into assets/character_templates/:
+  - src/mpfb/data/3dobjs/base.obj
+  - src/mpfb/data/targets/macrodetails/*.target.gz
+  - src/mpfb/data/targets/macrodetails/proportions/*.target.gz
+  - src/mpfb/data/targets/{torso,hip,chin,cheek,eyebrows,forehead,nose,eyes,mouth,breast}/*.target.gz
+  - src/mpfb/data/rigs/standard/weights.game_engine.json
+  - src/mpfb/data/rigs/standard/weights.default.json
+  - src/mpfb/data/uv_layers/lips_solid.json.gz
+  - src/mpfb/data/uv_layers/eyelids_solid.json.gz
+
+License Summary (verbatim from upstream LICENSE.md Part C & LICENSE.ASSETS.md):
+  The MakeHuman / MPFB2 bundled graphical assets (base mesh and proxies,
+  targets and modifiers, rigs, skinning weights, and JSON mesh metadata) are
+  dedicated to the public domain under Creative Commons CC0 1.0 Universal:
+  https://creativecommons.org/publicdomain/zero/1.0/
+
+Note:
+  Only CC0 asset data from src/mpfb/data/ is used to generate the binary
+  assets/character_templates/human_female.nanecharbase and
+  assets/character_templates/human_male.nanecharbase template files. No GPLv3
+  Python addon code from MPFB2 is included in this repository.
+
+Character Studio portrait textures — CC0 1.0 Universal
+
+  female_complexion.png contains normalized pigment and lip detail from
+  CutOff3D's Indian Female Skin (indian_skin2e.png), in the Skins 01 CC0 pack.
+  https://static.makehumancommunity.org/assets/assetpacks/skins01.html
+
+  male_complexion.png contains normalized pigment from Mindfront's Male
+  African Middleage skin. Both complexion atlases use tangent-normal and
+  surface detail from the same skin's _NRM and _SPEC maps in Skins 02 CC0.
+  The atlases retain the head UV layout and store a separate eyelid mask.
+  https://static.makehumancommunity.org/assets/assetpacks/skins02.html
+
+  eye_stroma.png derives from eyes/materials/green_eye.png in the MakeHuman
+  system assets. Its iris is reprojected and masked for per-character tinting.
+  https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html
