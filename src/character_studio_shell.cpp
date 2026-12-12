@@ -1953,11 +1953,10 @@ void CharacterStudioShell::draw_top_toolbar(
     ICharacterStudioTool& tool,
     CharacterToolFrameActions& actions) {
     const ImGuiWindowFlags bar_flags =
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+        ImGuiWindowFlags_HorizontalScrollbar;
     ImGui::Begin("Studio Bar", nullptr, bar_flags);
 
-    const CharacterStudioToolMeta meta = tool.meta();
-    ui_kit_.badge(meta.short_badge.data(), EditorTone::primary);
+    ui_kit_.brand_lockup("Character");
     ImGui::SameLine();
 
     std::string active_label = package_.identity.slug;
@@ -2027,9 +2026,7 @@ void CharacterStudioShell::draw_top_toolbar(
         actions.cook_to_project = true;
     }
 
-    ImGui::SameLine();
-    ImGui::TextDisabled("| Workspace:");
-    ImGui::SameLine();
+    if (ImGui::GetWindowWidth() >= 1680.0F) ImGui::SameLine(0, 16);
 
     const bool is_gen = (active_workspace_ == CharacterStudioWorkspace::anatomy_groom);
     const bool is_outfit = (active_workspace_ == CharacterStudioWorkspace::wardrobe_paint);

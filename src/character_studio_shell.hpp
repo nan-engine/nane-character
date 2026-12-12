@@ -4,7 +4,7 @@
 #include "character_ai_bridge.hpp"
 #include "character_hair_motion.hpp"
 #include "character_surface_picker.hpp"
-#include "editor_ui_kit.hpp"
+#include <nane/ui_kit.hpp>
 #include "fly_camera.hpp"
 #include "performance_metrics.hpp"
 #include "renderer.hpp"
