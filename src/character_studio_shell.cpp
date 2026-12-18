@@ -27,6 +27,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
+#include <commdlg.h>
 #endif
 
 namespace nane {
@@ -410,6 +411,11 @@ struct ViewportRay final {
     return std::filesystem::current_path();
 }
 
+[[nodiscard]] std::string path_utf8(const std::filesystem::path& path) {
+    const auto bytes = path.generic_u8string();
+    return {bytes.begin(), bytes.end()};
+}
+
 void write_mcp_response(const Json& response) {
     const std::string line = response.dump();
     std::fwrite(line.data(), 1U, line.size(), stdout);
@@ -451,8 +457,8 @@ void write_mcp_response(const Json& response) {
         {"submesh_count", mesh.submeshes.size()},
         {"workspace", std::string(to_token(workspace))},
         {"last_cook_verified", last_cook_verified},
-        {"character_path", char_path.generic_string()},
-        {"project_directory", project_dir.generic_string()},
+        {"character_path", path_utf8(char_path)},
+        {"project_directory", path_utf8(project_dir)},
         {"default_clips", clip_names},
     };
 }
@@ -783,6 +789,10 @@ int CharacterStudioShell::run(
         return 0;
     }
     if (args.cli_mode || args.has_flag("dry-run")) {
+        if (ImportedCharacter::accepts(args.character_path)) {
+            std::cerr << "Open .naneasset.json in the editor without --cli or --dry-run.\n";
+            return 2;
+        }
         return tool.run_cli(args);
     }
 
@@ -830,10 +840,15 @@ int CharacterStudioShell::run(
 
         if (!preview_paused_) {
             preview_time_ += dt_seconds;
+            if (!package_.gnm_head.empty() && !preview_matching_) {
+                const auto it = std::ranges::find(preview_clips_, preview_clip_name_, &AnimationClip::name);
+                if (it != preview_clips_.end() && it->duration_seconds > 0.F && preview_time_ > it->duration_seconds)
+                    preview_time_ = wrap_clip_time(preview_time_, it->duration_seconds, it->looping);
+            }
         }
 
         poll_ai_completion(tool);
-        tool.on_frame_tick(*this, dt_seconds);
+        if (!imported_) tool.on_frame_tick(*this, dt_seconds);
 
         if (renderer_.poll_assets()) {
             submitted_scene_revision_ = 0U;
@@ -843,7 +858,7 @@ int CharacterStudioShell::run(
             rebuild_preview_assets();
             preview_rebuild_requested_ = false;
             cooked_before_ui = true;
-        } else {
+        } else if (!imported_) {
             cooked_before_ui = update_brush_preview();
         }
         if (cooked_before_ui) {
@@ -857,15 +872,18 @@ int CharacterStudioShell::run(
             scene_instances_, scene_models_, scene_lights_);
         if (view.revision != submitted_scene_revision_) {
             std::string scene_err;
-            const std::filesystem::path asset_root = preview_temp_dir_.dir / "assets";
+            const auto asset_root = imported_ ? imported_->root : preview_temp_dir_.dir / "assets";
             if (!renderer_.update_editor_scene(view, asset_root, scene_err) &&
                 !scene_err.empty()) {
+                preview_error_ = scene_err;
                 set_status("Preview scene load error: " + scene_err, EditorTone::danger);
             }
             submitted_scene_revision_ = view.revision;
         }
 
-        if (preview_node_id_ && !preview_mesh().skeleton.bones.empty()) {
+        if (imported_) {
+            sample_imported_pose();
+        } else if (preview_node_id_ && !preview_mesh().skeleton.bones.empty()) {
             FacialPreviewParams effective_facial = preview_facial_;
             if (active_speech_) {
                 const VisemeKeyframe vk = sample_viseme_track(
@@ -896,6 +914,14 @@ int CharacterStudioShell::run(
                     effective_facial,
                     preview_pose_);
             }
+            bool pinned = false;
+            for (auto& control : package_.morph_controls) {
+                if (control.bone >= preview_pose_.bone_count) continue;
+                auto& x = preview_pose_.local[control.bone].translation.x;
+                if (control.pinned) { x = control.value; pinned = true; }
+                else control.value = std::clamp(x, -1.F, 1.F);
+            }
+            if (pinned) recompute_skeleton_pose_matrices(preview_mesh().skeleton, preview_pose_);
             if (bind_pose_override_) hair_motion_ = {};
             else if (package_.wardrobe.groom.physics) {
                 hair_motion_.update(preview_mesh().skeleton, preview_pose_, preview_paused_ ? 0.F : dt_seconds);
@@ -913,9 +939,9 @@ int CharacterStudioShell::run(
         ++rendered_frames_;
 
         if (!screenshot_output_path_.empty()) {
-            const std::size_t expected_textures = preview_mesh().submeshes.size() * 3U;
+            const std::size_t expected_textures = imported_ ? 0U : preview_mesh().submeshes.size() * 3U;
             const bool assets_ready =
-                rendered_frames_ >= 12U &&
+                rendered_frames_ >= (imported_ ? 40U : 12U) &&
                 renderer_.resident_editor_model_count() > 0U &&
                 renderer_.resident_editor_texture_count() >= expected_textures;
             if (!screenshot_requested_once_ && (assets_ready || rendered_frames_ >= 45U)) {
@@ -990,30 +1016,37 @@ void CharacterStudioShell::initialize_gui(
         throw std::runtime_error(err);
     }
 
-    if (!load_or_create_character_package(
+    if (ImportedCharacter::accepts(character_path_)) {
+        if (!load_character_file(character_path_, tool, err)) throw std::runtime_error(err);
+    } else if (!load_or_create_character_package(
             character_path_, args.character_slug, package_, err)) {
         package_ = make_default_character_package(args.character_slug, args.character_slug);
         set_status("Created fresh character template: " + err, EditorTone::warning);
     } else {
         set_status("Loaded " + character_path_.filename().string(), EditorTone::success);
     }
-    apply_cli_preview_overrides(args, package_);
+    if (!imported_) apply_cli_preview_overrides(args, package_);
     package_dirty_ = false;
     last_cook_verified_ = false;
     refresh_project_characters();
-    tool.on_package_loaded(package_);
-    tool.on_workspace_changed(*this, active_workspace_);
+    if (!imported_) {
+        tool.on_package_loaded(package_);
+        tool.on_workspace_changed(*this, active_workspace_);
+    }
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         throw std::runtime_error(std::string("SDL_Init failed: ") + SDL_GetError());
     }
     sdl_initialized_ = true;
 
+    const char* capture = SDL_getenv("NANE_OFFSCREEN_CAPTURE");
+    const bool offscreen = capture && std::string_view(capture) == "1";
     window_.handle = SDL_CreateWindow(
         window_title_base_.c_str(),
         static_cast<int>(args.width),
         static_cast<int>(args.height),
-        Renderer::window_flags() | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        Renderer::window_flags() | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+            (offscreen ? SDL_WINDOW_HIDDEN : 0));
     if (window_.handle == nullptr) {
         throw std::runtime_error(std::string("SDL_CreateWindow failed: ") + SDL_GetError());
     }
@@ -1112,8 +1145,10 @@ void CharacterStudioShell::initialize_gui(
 
     rebuild_preview_assets();
     preview_rebuild_requested_ = false;
-    if (args.focus_face) {
+    if (args.focus_face || (imported_ && imported_->extent.y < .9F)) {
         focus_camera_face();
+    } else if (imported_) {
+        focus_camera_full_body();
     } else if (args.has_flag("closeup")) {
         focus_camera_full_body();
         const float h = std::clamp(package_.body.height_meters, 1.2F, 2.5F);
@@ -1129,7 +1164,7 @@ void CharacterStudioShell::initialize_gui(
     }
 
     // Flush initial package-loaded defaults before applying deterministic CLI preview overrides.
-    tool.on_frame_tick(*this, 0.0F);
+    if (!imported_) tool.on_frame_tick(*this, 0.0F);
 
     if (const auto clip_opt = args.find_option("clip")) {
         if (!clip_opt->empty()) {
@@ -1148,7 +1183,7 @@ void CharacterStudioShell::initialize_gui(
     if (const auto blink = args.find_option("eye-blink")) {
         preview_facial_.eye_blink = std::clamp(parse_finite_float(*blink).value_or(0.F), 0.F, 1.F);
     }
-    if (args.has_flag("motion-matching")) {
+    if (!imported_ && args.has_flag("motion-matching")) {
         preview_matching_ = true;
         if (const auto speed = args.find_option("motion-speed")) {
             motion_intent_.local_velocity.y = parse_finite_float(*speed).value_or(0.0F);
@@ -1161,6 +1196,18 @@ void CharacterStudioShell::initialize_gui(
     if (const auto target_y_opt = args.find_option("camera-target-y")) {
         if (const auto ty = parse_finite_float(*target_y_opt)) {
             orbit_target_.y = std::clamp(*ty, 0.05F, 2.6F);
+            camera_adjusted = true;
+        }
+    }
+    if (const auto target = args.find_option("camera-target-z")) {
+        if (const auto value = parse_finite_float(*target)) {
+            orbit_target_.z = std::clamp(*value, -2.6F, 2.6F);
+            camera_adjusted = true;
+        }
+    }
+    if (const auto pitch = args.find_option("pitch-deg")) {
+        if (const auto value = parse_finite_float(*pitch)) {
+            orbit_elevation_ = glm::radians(*value);
             camera_adjusted = true;
         }
     }
@@ -1321,6 +1368,27 @@ void CharacterStudioShell::rebuild_preview_assets() {
     brush_preview_worker_.invalidate();
     brush_preview_.reset();
     left_mouse_dragging_tool_ = false;
+    if (imported_) {
+        renderer_.reset_editor_asset_cache();
+        preview_surface_ = {};
+        preview_error_.clear();
+        preview_model_rel_ = imported_->model;
+        if (auto node = preview_scene_.node(preview_node_id_)) {
+            node->get().asset_path = preview_model_rel_;
+            node->get().transform = SceneTransform{};
+        }
+        if (auto rig = preview_scene_.node(studio_light_rig_)) {
+            rig->get().transform.translation = imported_->center +
+                glm::vec3(0.F, .5F * imported_->extent.y - 1.72F, 0.F);
+        }
+        preview_scene_.mark_content_changed();
+        submitted_scene_revision_ = 0U;
+        set_bind_pose(imported_->skeleton, preview_pose_);
+        if (imported_->extent.y < .9F) focus_camera_face();
+        else focus_camera_full_body();
+        frame_loaded_character_ = false;
+        return;
+    }
     sanitize_character_package(package_);
     BakedPreview preview;
     if (!cook_character_preview(package_, preview_temp_dir_.dir, preview.report,
@@ -1351,7 +1419,7 @@ void CharacterStudioShell::install_preview(BakedPreview&& preview) {
         node->get().transform = SceneTransform{};
     }
     if (auto rig = preview_scene_.node(studio_light_rig_)) {
-        rig->get().transform.translation.y = package_.body.height_meters - 1.70F;
+        rig->get().transform.translation = glm::vec3(0.F, package_.body.height_meters - 1.70F, 0.F);
     }
     preview_scene_.mark_content_changed();
     submitted_scene_revision_ = 0U;
@@ -1359,6 +1427,19 @@ void CharacterStudioShell::install_preview(BakedPreview&& preview) {
     preview_error_.clear();
     hair_motion_ = {};
     preview_surface_ = std::move(preview.surface);
+    // Bone indices change when the detail tier or groom changes. Rebind by name.
+    auto previous = std::move(package_.morph_controls);
+    package_.morph_controls.clear();
+    const auto& bones = preview_mesh().skeleton.bones;
+    for (std::size_t i = 0; i < bones.size(); ++i) {
+        if (!bones[i].name.starts_with("morph:")) continue;
+        const auto name = bones[i].name.substr(6);
+        const auto it = std::ranges::find(previous, name, &CharacterMorphControl::name);
+        auto label = name;
+        std::ranges::replace(label, '_', ' ');
+        auto& c = package_.morph_controls.emplace_back(i, name, std::move(label));
+        if (it != previous.end()) { c.pinned = it->pinned; c.value = it->value; }
+    }
     displayed_surface_valid_ = false;
     preview_clips_ = std::move(preview.geometry.clips);
     motion_player_ = {};
@@ -1411,9 +1492,17 @@ void CharacterStudioShell::update_orbit_camera() noexcept {
 
 void CharacterStudioShell::focus_camera_full_body() noexcept {
     static_cast<void>(renderer_.set_vertical_fov_degrees(40.0F));
+    if (imported_) {
+        orbit_target_ = imported_->center;
+        orbit_distance_ = 1.65F * std::max({imported_->extent.x, imported_->extent.y, imported_->extent.z});
+        orbit_azimuth_ = .14F;
+        orbit_elevation_ = .03F;
+        update_orbit_camera();
+        return;
+    }
     const float h = std::clamp(package_.body.height_meters, 1.2F, 2.5F);
     orbit_target_ = glm::vec3(0.0F, h * 0.50F, 0.0F);
-    orbit_distance_ = std::max(2.15F, h * 1.48F);
+    orbit_distance_ = std::max(2.15F, h * (package_.gnm_head.empty() ? 1.48F : 1.65F));
     orbit_azimuth_ = 0.20F;
     orbit_elevation_ = 0.08F;
     update_orbit_camera();
@@ -1421,6 +1510,16 @@ void CharacterStudioShell::focus_camera_full_body() noexcept {
 
 void CharacterStudioShell::focus_camera_face() noexcept {
     static_cast<void>(renderer_.set_vertical_fov_degrees(34.0F));
+    if (imported_) {
+        const auto size = imported_->extent;
+        const float head = std::min(.235F, size.y * .63F);
+        orbit_target_ = imported_->center + glm::vec3(0.F, size.y*.5F - head*.55F, .22F*size.z);
+        orbit_distance_ = 2.55F*head;
+        orbit_azimuth_ = -.16F;
+        orbit_elevation_ = .01F;
+        update_orbit_camera();
+        return;
+    }
     const float h = std::clamp(package_.body.height_meters, 1.2F, 2.5F);
     glm::vec3 target(0.0F, h * 0.905F, 0.03F);
     if (preview_mesh().skeleton.bones.size() > 44U) {
@@ -1434,7 +1533,7 @@ void CharacterStudioShell::focus_camera_face() noexcept {
         }
     }
     orbit_target_ = target;
-    orbit_distance_ = 0.50F * (h / 1.78F) * package_.body.face.head_scale;
+    orbit_distance_ = (package_.gnm_head.empty() ? .50F : .57F) * (h / 1.78F) * package_.body.face.head_scale;
     orbit_azimuth_ = 0.16F;
     orbit_elevation_ = 0.04F;
     update_orbit_camera();
@@ -1576,7 +1675,8 @@ void CharacterStudioShell::refresh_project_characters() {
     project_characters_.clear();
     const auto discovered = discover_project_character_packages(project_directory_);
     auto make_label = [](const std::filesystem::path& p) {
-        std::string name = p.filename().string();
+        if (ImportedCharacter::accepts(p)) return path_utf8(p.stem().stem());
+        auto name = path_utf8(p.filename());
         static constexpr std::string_view suffix = ".nanechar.json";
         if (name.size() > suffix.size() && name.ends_with(suffix)) {
             name.resize(name.size() - suffix.size());
@@ -1611,15 +1711,63 @@ void CharacterStudioShell::refresh_project_characters() {
 }
 
 bool CharacterStudioShell::load_character_file(
-    const std::filesystem::path& path,
+    const std::filesystem::path& selected,
     ICharacterStudioTool& tool,
     std::string& error) {
+    auto path = selected;
     CharacterPackage loaded{};
-    if (!load_character_package_file(path, loaded, error)) {
+    std::optional<ImportedCharacter> model;
+    // Prefer the editable document when opening a linked portrait or a Studio
+    // cook. A name match alone must never swap in an unrelated character.
+    if (ImportedCharacter::accepts(selected)) {
+        const auto filename = selected.stem().stem().wstring() + L".nanechar.json";
+        const auto folder = selected.parent_path();
+        const auto source = folder / "source" / filename;
+        const auto linked = folder.parent_path() / "characters" / filename;
+        std::error_code ec;
+        if (folder.filename() == "assets" && std::filesystem::is_regular_file(linked, ec)) {
+            CharacterPackage candidate;
+            std::string diagnostic;
+            if (load_character_package_file(linked, candidate, diagnostic) && !candidate.gnm_head.empty() &&
+                std::filesystem::equivalent(candidate.gnm_head, selected, ec)) path = linked;
+        } else if (folder.parent_path().filename() == "characters" &&
+                   folder.filename() == selected.stem().stem() &&
+                   std::filesystem::is_regular_file(source, ec)) {
+            const auto editable = folder.parent_path().parent_path().parent_path() / "characters" / filename;
+            path = std::filesystem::is_regular_file(editable, ec) ? editable : source;
+        }
+    }
+    if (ImportedCharacter::accepts(path)) {
+        model.emplace();
+        if (!model->load(path, error)) {
+            set_status("Open failed: " + error, EditorTone::danger);
+            return false;
+        }
+        loaded.identity.slug = model->name;
+        loaded.identity.display_name = model->name;
+        if (!loaded.identity.display_name.empty()) {
+            auto& first = loaded.identity.display_name.front();
+            if (first >= 'a' && first <= 'z') first = static_cast<char>(first - 'a' + 'A');
+        }
+    } else if (!load_character_package_file(path, loaded, error)) {
         set_status("Load failed: " + error, EditorTone::danger);
         return false;
     }
     stop_speech_preview();
+    leave_import();
+    if (model) {
+        imported_ = std::move(model);
+        preview_clips_ = std::move(imported_->clips);
+        preview_clip_name_ = preview_clips_.empty() ? "" : preview_clips_.front().name;
+        preview_paused_ = true;
+        preview_matching_ = bind_pose_override_ = preview_brush_visible_ = false;
+        preview_time_ = 0.F;
+        morph_filter_.fill(0);
+        preview_pose_.bone_count = 0;
+        left_mouse_dragging_tool_ = false;
+        brush_preview_.reset();
+        brush_preview_worker_.invalidate();
+    }
     package_ = std::move(loaded);
     frame_loaded_character_ = true;
     preview_matches_document_ = false;
@@ -1629,10 +1777,13 @@ bool CharacterStudioShell::load_character_file(
     last_cook_report_.reset();
     last_cook_verified_ = false;
     preview_rebuild_requested_ = true;
-    tool.on_package_loaded(package_);
+    if (!imported_) {
+        tool.on_package_loaded(package_);
+        tool.on_workspace_changed(*this, active_workspace_);
+    }
     refresh_project_characters();
     update_window_title();
-    set_status("Loaded " + character_path_.filename().string(), EditorTone::success);
+    set_status("Loaded " + (imported_ ? imported_->model : path_utf8(character_path_.filename())), EditorTone::success);
     return true;
 }
 
@@ -1641,6 +1792,7 @@ void CharacterStudioShell::apply_new_character(
     const std::filesystem::path& path,
     ICharacterStudioTool& tool) {
     stop_speech_preview();
+    leave_import();
     sanitize_character_package(pkg);
     package_ = std::move(pkg);
     frame_loaded_character_ = true;
@@ -1659,6 +1811,7 @@ void CharacterStudioShell::apply_new_character(
 bool CharacterStudioShell::save_character_as_slug(
     const std::string_view slug,
     std::string& error) {
+    if (imported_) { error = "Use Save Pose for imported models."; return false; }
     const std::string clean_slug = sanitize_character_slug(slug);
     const auto original_path = character_path_;
     const auto original_slug = package_.identity.slug;
@@ -1677,6 +1830,21 @@ bool CharacterStudioShell::save_character_as_slug(
 }
 
 bool CharacterStudioShell::save_character(std::string& error) {
+    if (imported_) {
+        if (imported_->controls.empty()) {
+            error = "This model has no morph controls to save.";
+            set_status(error, EditorTone::warning);
+            return false;
+        }
+        if (!imported_->save_pose(error)) {
+            set_status("Pose save failed: " + error, EditorTone::danger);
+            return false;
+        }
+        package_dirty_ = false;
+        update_window_title();
+        set_status("Saved " + imported_->name + ".nanepose.json", EditorTone::success);
+        return true;
+    }
     if (character_path_.empty()) {
         character_path_ = default_character_package_path(
             project_directory_, package_.identity.slug);
@@ -1696,6 +1864,7 @@ bool CharacterStudioShell::cook_to_project_with_options(
     const CharacterCookOptions& opts,
     const bool verify_after_cook,
     std::string& error) {
+    if (imported_) { error = "This model is already cooked."; return false; }
     if (!save_character(error)) {
         return false;
     }
@@ -1729,19 +1898,195 @@ bool CharacterStudioShell::cook_to_project(std::string& error) {
     return cook_to_project_with_options(opts, true, error);
 }
 
+void CharacterStudioShell::leave_import() {
+    if (!imported_) return;
+    imported_.reset();
+    preview_clips_.clear();
+    preview_clip_name_ = "idle";
+    preview_time_ = 0.F;
+    preview_paused_ = bind_pose_override_ = false;
+    preview_pose_.bone_count = 0;
+    preview_height_meters_ = 0.F;
+}
+
+void CharacterStudioShell::request_open(const std::filesystem::path& path, ICharacterStudioTool& tool) {
+    if (package_dirty_) {
+        pending_unsaved_action_ = PendingUnsavedAction::switch_character;
+        pending_switch_path_ = path;
+        open_unsaved_modal_ = true;
+        return;
+    }
+    std::string error;
+    static_cast<void>(load_character_file(path, tool, error));
+}
+
+void CharacterStudioShell::choose_document(ICharacterStudioTool& tool, bool link_head) {
+#ifdef _WIN32
+    std::vector<wchar_t> path(32768);
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = static_cast<HWND>(SDL_GetPointerProperty(
+        SDL_GetWindowProperties(window_.handle), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    dialog.lpstrFile = path.data();
+    dialog.nMaxFile = static_cast<DWORD>(path.size());
+    dialog.lpstrTitle = link_head ? L"Link a GNM OpenXR portrait to this body" : L"Open character or import a Nane model";
+    dialog.lpstrFilter = link_head ? L"GNM portrait\0*.naneasset.json\0" :
+                         L"Characters and models\0*.nanechar.json;*.naneasset.json\0"
+                         L"Nane models\0*.naneasset.json\0Character packages\0*.nanechar.json\0";
+    dialog.lpstrInitialDir = project_directory_.c_str();
+    dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&dialog)) {
+        if (CommDlgExtendedError()) set_status("Could not open file picker.", EditorTone::danger);
+        return;
+    }
+    const std::filesystem::path selected(path.data());
+    if (!link_head) { request_open(selected, tool); return; }
+    auto original = package_;
+    package_.gnm_head = selected;
+    package_.gnm_two_view = false;
+    package_.morph_controls.clear();
+    rebuild_preview_assets();
+    if (!preview_error_.empty()) {
+        package_ = std::move(original);
+        return;
+    }
+    mark_package_dirty();
+    focus_camera_face();
+    set_status("Linked " + path_utf8(selected.filename()), EditorTone::success);
+#else
+    (void)tool;
+    set_status("Drop a character file onto the viewport.", EditorTone::info);
+#endif
+}
+
+void CharacterStudioShell::sample_imported_pose() {
+    const auto& skeleton = imported_->skeleton;
+    const auto clip = std::ranges::find(preview_clips_, preview_clip_name_, &AnimationClip::name);
+    if (bind_pose_override_ || clip == preview_clips_.end()) {
+        set_bind_pose(skeleton, preview_pose_);
+    } else {
+        if (preview_time_ > clip->duration_seconds)
+            preview_time_ = wrap_clip_time(preview_time_, clip->duration_seconds, true);
+        sample_animation_clip(skeleton, *clip, preview_time_, false, preview_pose_);
+    }
+    imported_->apply_controls(preview_pose_);
+    for (auto& c : imported_->controls) {
+        if (!c.pinned && c.bone < preview_pose_.bone_count)
+            c.value = std::clamp(preview_pose_.local[c.bone].translation.x, -1.F, 1.F);
+    }
+    compute_skinning_matrices(skeleton, preview_pose_);
+    renderer_.set_skinned_model_pose(preview_node_id_, preview_model_rel_, preview_pose_.active_skin_matrices());
+}
+
+void CharacterStudioShell::draw_model_inspector() {
+    const auto& doc = *imported_;
+    ui_kit_.section_header(EditorIcon::cube, "Imported character");
+    ImGui::TextWrapped("%s", doc.model.c_str());
+    ImGui::Spacing();
+    ImGui::Text("%zu vertices    %zu triangles", doc.vertex_count, doc.triangle_count);
+    ImGui::Text("%zu bones    %zu morphs    %zu %s", doc.skeleton.bones.size(),
+                doc.controls.size(), preview_clips_.size(), preview_clips_.size() == 1 ? "clip" : "clips");
+    ImGui::Spacing();
+    ui_kit_.section_header(EditorIcon::play, "Animation");
+    if (preview_clips_.empty()) ImGui::TextDisabled("No clips in this model");
+    for (const auto& clip : preview_clips_) {
+        if (ImGui::Selectable(clip.name.c_str(), preview_clip_name_ == clip.name)) {
+            set_preview_clip(clip.name);
+            bind_pose_override_ = false;
+        }
+    }
+    ImGui::Spacing();
+    ui_kit_.section_header(EditorIcon::material, "Mesh and materials");
+    if (ImGui::BeginTable("##parts", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupColumn("Part");
+        ImGui::TableSetupColumn("Material");
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(doc.parts.size()));
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const auto& part = doc.parts[static_cast<std::size_t>(i)];
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(part.name.c_str());
+                ImGui::TableNextColumn();
+                if (part.material_index < doc.materials.size())
+                    ImGui::TextUnformatted(doc.materials[part.material_index].c_str());
+            }
+        }
+        ImGui::EndTable();
+    }
+    ImGui::Spacing();
+    ImGui::TextWrapped("Right drag to orbit, middle drag to pan. Scroll to zoom.");
+}
+
+void CharacterStudioShell::draw_morph_editor() {
+    auto& controls = imported_ ? imported_->controls : package_.morph_controls;
+    ui_kit_.section_header(EditorIcon::cube, "Morph controls");
+    if (controls.empty()) {
+        ImGui::TextWrapped("This model has no morph targets.");
+        return;
+    }
+    ImGui::TextWrapped("Adjust a slider to pin its value over the clip. Uncheck to follow the animation.");
+    if (ImGui::Button("Clear pins")) {
+        for (auto& c : controls) {
+            if (c.pinned) { c.pinned = false; mark_package_dirty(); }
+        }
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1.F);
+    ImGui::InputTextWithHint("##FindMorph", "Filter morphs", morph_filter_.data(), morph_filter_.size());
+    ImGui::Spacing();
+    if (ImGui::BeginChild("##Morphs")) {
+        for (auto& c : controls) {
+            if (morph_filter_[0] && !ImStristr(c.label.c_str(), nullptr, morph_filter_.data(), nullptr) &&
+                !ImStristr(c.name.c_str(), nullptr, morph_filter_.data(), nullptr)) continue;
+            ImGui::PushID(static_cast<int>(c.bone));
+            if (ImGui::Checkbox("##Pin", &c.pinned)) mark_package_dirty();
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(std::max(74.F, ImGui::GetContentRegionAvail().x * .44F));
+            if (ImGui::SliderFloat("##Weight", &c.value, -1.F, 1.F, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                c.pinned = true;
+                mark_package_dirty();
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted(c.label.c_str());
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+}
+
+void CharacterStudioShell::draw_model_timeline() {
+    const auto clip = std::ranges::find(preview_clips_, preview_clip_name_, &AnimationClip::name);
+    if (clip == preview_clips_.end() || clip->duration_seconds <= 0.F) return;
+    ImGui::TextDisabled("| %.2f / %.2f s", preview_time_, clip->duration_seconds);
+    ImGui::SetNextItemWidth(-1.F);
+    if (ImGui::SliderFloat("##Scrub", &preview_time_, 0.F, clip->duration_seconds, "%.3f s",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+        preview_paused_ = true;
+        bind_pose_override_ = false;
+    }
+}
+
 void CharacterStudioShell::handle_sdl_event(
     const SDL_Event& event,
     ICharacterStudioTool& tool) {
     if (imgui_initialized_) {
         ImGui_ImplSDL3_ProcessEvent(&event);
     }
-    if (event.type == SDL_EVENT_QUIT) {
-        running_ = false;
+    if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
+        const std::string_view filename(event.drop.data);
+        request_open(std::filesystem::path(std::u8string(filename.begin(), filename.end())), tool);
         return;
     }
-    if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-        event.window.windowID == main_window_id_) {
-        running_ = false;
+    if (event.type == SDL_EVENT_QUIT || (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+        event.window.windowID == main_window_id_)) {
+        if ((imported_ || !package_.gnm_head.empty()) && package_dirty_) {
+            pending_unsaved_action_ = PendingUnsavedAction::close;
+            open_unsaved_modal_ = true;
+        } else {
+            running_ = false;
+        }
         return;
     }
     if ((event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
@@ -1755,7 +2100,9 @@ void CharacterStudioShell::handle_sdl_event(
         const SDL_Keymod mods = SDL_GetModState();
         const bool ctrl = (mods & SDL_KMOD_CTRL) != 0;
         const bool alt = (mods & SDL_KMOD_ALT) != 0;
-        if (ctrl && event.key.key == SDLK_S) {
+        if (ctrl && event.key.key == SDLK_O) {
+            choose_document(tool);
+        } else if (ctrl && event.key.key == SDLK_S) {
             std::string err;
             static_cast<void>(save_character(err));
         } else if (ctrl && event.key.key == SDLK_N) {
@@ -1768,6 +2115,8 @@ void CharacterStudioShell::handle_sdl_event(
                 copy_cstr(new_char_slug_buf_.data(), new_char_slug_buf_.size(), "new_character");
                 open_new_char_modal_ = true;
             }
+        } else if (imported_ && event.key.key >= SDLK_1 && event.key.key <= SDLK_4) {
+            return;
         } else if (!ctrl && !alt && event.key.key == SDLK_1) {
             set_workspace(CharacterStudioWorkspace::anatomy_groom, &tool);
         } else if (!ctrl && !alt && event.key.key == SDLK_2) {
@@ -1782,6 +2131,7 @@ void CharacterStudioShell::handle_sdl_event(
             focus_camera_face();
         } else if (event.key.key == SDLK_SPACE) {
             preview_paused_ = !preview_paused_;
+            if (imported_) bind_pose_override_ = false;
         }
     }
 }
@@ -1839,20 +2189,31 @@ bool CharacterStudioShell::render_gui_frame(
     draw_top_toolbar(tool, actions);
 
     ImGui::Begin("Tool Controls");
-    tool.draw_left_panel(*this, actions);
+    if (imported_) draw_model_inspector();
+    else tool.draw_left_panel(*this, actions);
     ImGui::End();
 
     draw_viewport_panel(tool, actions);
 
     ImGui::Begin("Inspector & AI");
-    draw_ai_status_widget(actions);
-    ImGui::Separator();
-    tool.draw_right_panel(*this, actions);
+    if (imported_) {
+        draw_morph_editor();
+    } else {
+        draw_ai_status_widget(actions);
+        ImGui::Separator();
+        if (!package_.morph_controls.empty() && active_workspace_ == CharacterStudioWorkspace::acting_dialogue &&
+            ImGui::CollapsingHeader("OpenXR facial channels")) {
+            if (ImGui::BeginChild("##HeadWeights", ImVec2(0.F, 380.F))) draw_morph_editor();
+            ImGui::EndChild();
+        }
+        tool.draw_right_panel(*this, actions);
+    }
     ImGui::End();
 
     ImGui::Begin("Timeline & Output");
     if (ImGui::SmallButton(preview_paused_ ? "Play" : "Pause")) {
         preview_paused_ = !preview_paused_;
+        if (imported_) bind_pose_override_ = false;
     }
     ImGui::SameLine();
     ImGui::Checkbox("Bind Pose", &bind_pose_override_);
@@ -1863,6 +2224,7 @@ bool CharacterStudioShell::render_gui_frame(
             const bool sel = (clip.name == preview_clip_name_);
             if (ImGui::Selectable(clip.name.c_str(), sel)) {
                 set_preview_clip(clip.name);
+                if (imported_) bind_pose_override_ = false;
             }
         }
         ImGui::EndCombo();
@@ -1875,11 +2237,12 @@ bool CharacterStudioShell::render_gui_frame(
     ImGui::SameLine();
     ImGui::TextDisabled(
         "| Source: %zu verts / %zu tris / %zu submeshes",
-        preview_mesh().vertices.size(),
-        preview_mesh().indices.size() / 3U,
-        preview_mesh().submeshes.size());
+        imported_ ? imported_->vertex_count : preview_mesh().vertices.size(),
+        imported_ ? imported_->triangle_count : preview_mesh().indices.size() / 3U,
+        imported_ ? imported_->parts.size() : preview_mesh().submeshes.size());
     ImGui::SameLine();
-    tool.draw_bottom_panel(*this, actions);
+    if (!imported_) tool.draw_bottom_panel(*this, actions);
+    if (imported_ || (!package_.gnm_head.empty() && !preview_matching_)) draw_model_timeline();
     ImGui::Separator();
     ui_kit_.status_text(status_message_.c_str(), status_tone_);
     ImGui::End();
@@ -1959,7 +2322,7 @@ void CharacterStudioShell::draw_top_toolbar(
     ui_kit_.brand_lockup("Character");
     ImGui::SameLine();
 
-    std::string active_label = package_.identity.slug;
+    std::string active_label = imported_ ? package_.identity.display_name : package_.identity.slug;
     if (package_dirty_) {
         active_label += " *";
     }
@@ -1978,14 +2341,10 @@ void CharacterStudioShell::draw_top_toolbar(
                 e_ec ? entry.path.lexically_normal() : e_canon;
             const bool is_cur = (e_cmp == cur_cmp);
             if (ImGui::Selectable(entry.label.c_str(), is_cur) && !is_cur) {
-                if (package_dirty_) {
-                    pending_unsaved_action_ = PendingUnsavedAction::switch_character;
-                    pending_switch_path_ = entry.path;
-                    open_unsaved_modal_ = true;
-                } else {
-                    std::string err;
-                    static_cast<void>(load_character_file(entry.path, tool, err));
-                }
+                // Loading refreshes the list. Do not keep a reference or iterate past this point.
+                const auto selected = entry.path;
+                request_open(selected, tool);
+                break;
             }
         }
         ImGui::EndCombo();
@@ -1998,6 +2357,12 @@ void CharacterStudioShell::draw_top_toolbar(
         set_status(
             "Found " + std::to_string(project_characters_.size()) + " character(s).",
             EditorTone::info);
+    }
+    ImGui::SameLine();
+    if (ui_kit_.action_button(
+            "BarImport", EditorIcon::import_asset, "Import",
+            EditorButtonStyle::secondary)) {
+        choose_document(tool);
     }
     ImGui::SameLine();
     if (ui_kit_.action_button(
@@ -2015,46 +2380,65 @@ void CharacterStudioShell::draw_top_toolbar(
     }
     ImGui::SameLine();
     if (ui_kit_.action_button(
-            "BarSave", EditorIcon::save, package_dirty_ ? "Save *" : "Save",
-            EditorButtonStyle::secondary)) {
+            "BarSave", EditorIcon::save, imported_ ? (package_dirty_ ? "Save Pose *" : "Save Pose") :
+                (package_dirty_ ? "Save *" : "Save"),
+            imported_ ? EditorButtonStyle::primary : EditorButtonStyle::secondary,
+            !imported_ || !imported_->controls.empty())) {
         actions.save_package = true;
     }
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "BarCook", EditorIcon::import_asset, "Cook & Verify",
-            EditorButtonStyle::primary)) {
-        actions.cook_to_project = true;
-    }
+    if (!imported_) {
+        ImGui::SameLine();
+        if (ui_kit_.action_button("LinkHead", EditorIcon::model,
+                package_.gnm_head.empty() ? "Link GNM Head" : "Replace GNM Head",
+                EditorButtonStyle::secondary)) choose_document(tool, true);
+        if (!package_.gnm_head.empty()) {
+            ImGui::SameLine();
+            if (ui_kit_.icon_button("UnlinkHead", EditorIcon::revert, "Return to generated head",
+                                     EditorButtonStyle::quiet)) {
+                package_.gnm_head.clear();
+                package_.morph_controls.clear();
+                set_preview_clip("idle");
+                mark_package_dirty();
+                request_preview_rebuild();
+            }
+        }
+        ImGui::SameLine();
+        if (ui_kit_.action_button(
+                "BarCook", EditorIcon::import_asset, "Cook & Verify",
+                EditorButtonStyle::primary)) {
+            actions.cook_to_project = true;
+        }
 
-    if (ImGui::GetWindowWidth() >= 1680.0F) ImGui::SameLine(0, 16);
+        if (ImGui::GetWindowWidth() >= 1890.0F) ImGui::SameLine(0, 16);
 
-    const bool is_gen = (active_workspace_ == CharacterStudioWorkspace::anatomy_groom);
-    const bool is_outfit = (active_workspace_ == CharacterStudioWorkspace::wardrobe_paint);
-    const bool is_act = (active_workspace_ == CharacterStudioWorkspace::acting_dialogue);
-    const bool is_cook = (active_workspace_ == CharacterStudioWorkspace::cook_export);
+        const bool is_gen = (active_workspace_ == CharacterStudioWorkspace::anatomy_groom);
+        const bool is_outfit = (active_workspace_ == CharacterStudioWorkspace::wardrobe_paint);
+        const bool is_act = (active_workspace_ == CharacterStudioWorkspace::acting_dialogue);
+        const bool is_cook = (active_workspace_ == CharacterStudioWorkspace::cook_export);
 
-    if (ui_kit_.action_button(
-            "TabGen", EditorIcon::cube, "1. Anatomy & Groom",
-            EditorButtonStyle::quiet, true, is_gen)) {
-        set_workspace(CharacterStudioWorkspace::anatomy_groom, &tool);
-    }
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "TabOutfit", EditorIcon::material, "2. Wardrobe & Paint",
-            EditorButtonStyle::quiet, true, is_outfit)) {
-        set_workspace(CharacterStudioWorkspace::wardrobe_paint, &tool);
-    }
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "TabAct", EditorIcon::play, "3. Acting & Dialogue",
-            EditorButtonStyle::quiet, true, is_act)) {
-        set_workspace(CharacterStudioWorkspace::acting_dialogue, &tool);
-    }
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "TabCook", EditorIcon::import_asset, "4. Cook & Verify",
-            EditorButtonStyle::quiet, true, is_cook)) {
-        set_workspace(CharacterStudioWorkspace::cook_export, &tool);
+        if (ui_kit_.action_button(
+                "TabGen", EditorIcon::cube, "1. Anatomy & Groom",
+                EditorButtonStyle::quiet, true, is_gen)) {
+            set_workspace(CharacterStudioWorkspace::anatomy_groom, &tool);
+        }
+        ImGui::SameLine();
+        if (ui_kit_.action_button(
+                "TabOutfit", EditorIcon::material, "2. Wardrobe & Paint",
+                EditorButtonStyle::quiet, true, is_outfit)) {
+            set_workspace(CharacterStudioWorkspace::wardrobe_paint, &tool);
+        }
+        ImGui::SameLine();
+        if (ui_kit_.action_button(
+                "TabAct", EditorIcon::play, "3. Acting & Dialogue",
+                EditorButtonStyle::quiet, true, is_act)) {
+            set_workspace(CharacterStudioWorkspace::acting_dialogue, &tool);
+        }
+        ImGui::SameLine();
+        if (ui_kit_.action_button(
+                "TabCook", EditorIcon::import_asset, "4. Cook & Verify",
+                EditorButtonStyle::quiet, true, is_cook)) {
+            set_workspace(CharacterStudioWorkspace::cook_export, &tool);
+        }
     }
 
     ImGui::SameLine();
@@ -2093,6 +2477,8 @@ void CharacterStudioShell::draw_modals(ICharacterStudioTool& tool) {
                 !pending_switch_path_.empty()) {
                 std::string err;
                 static_cast<void>(load_character_file(pending_switch_path_, tool, err));
+            } else if (pending_unsaved_action_ == PendingUnsavedAction::close) {
+                running_ = false;
             } else if (pending_unsaved_action_ == PendingUnsavedAction::create_new) {
                 copy_cstr(new_char_name_buf_.data(), new_char_name_buf_.size(), "New Character");
                 copy_cstr(new_char_slug_buf_.data(), new_char_slug_buf_.size(), "new_character");
@@ -2114,7 +2500,6 @@ void CharacterStudioShell::draw_modals(ICharacterStudioTool& tool) {
         if (ui_kit_.action_button(
                 "UnsavedDiscard", EditorIcon::revert, "Discard Changes",
                 EditorButtonStyle::danger)) {
-            package_dirty_ = false;
             ImGui::CloseCurrentPopup();
             perform_pending();
         }
@@ -2249,7 +2634,7 @@ void CharacterStudioShell::draw_viewport_panel(
 
     const auto current_skin = renderer_.skinning_active_node_count() ?
         preview_pose_.active_skin_matrices() : std::span<const glm::mat4>{};
-    if (hovered && displayed_surface_valid_ && preview_matches_document_ && !preview_rebuild_requested_) {
+    if (!imported_ && hovered && displayed_surface_valid_ && preview_matches_document_ && !preview_rebuild_requested_) {
         const auto ray = compute_viewport_ray(
             io.MousePos, img_min, img_max, displayed_camera_, displayed_fov_);
         if (ray) {
@@ -2296,9 +2681,10 @@ void CharacterStudioShell::draw_viewport_panel(
         }
     }
 
-    if (show_skeleton_overlay_ &&
-        preview_pose_.bone_count == preview_mesh().skeleton.bones.size()) {
-        for (std::size_t bi = 0U; bi < preview_mesh().skeleton.bones.size(); ++bi) {
+    const auto& bones = active_skeleton().bones;
+    if (show_skeleton_overlay_ && preview_pose_.bone_count == bones.size()) {
+        for (std::size_t bi = 0U; bi < bones.size(); ++bi) {
+            if (bones[bi].name.starts_with("morph:")) continue;
             const glm::vec3 joint(preview_pose_.model_space[bi][3]);
             const auto sp = project_world_to_screen(
                 joint, camera_, renderer_.vertical_fov_degrees(), img_min, img_max);
@@ -2308,7 +2694,7 @@ void CharacterStudioShell::draw_viewport_panel(
             const bool is_face = bi >= character_body_bone_count;
             const ImU32 col = is_face ? IM_COL32(255, 130, 210, 230) : IM_COL32(90, 230, 175, 220);
             dl->AddCircleFilled(*sp, is_face ? 3.2F : 4.2F, col);
-            const std::int32_t parent = preview_mesh().skeleton.bones[bi].parent_index;
+            const std::int32_t parent = bones[bi].parent_index;
             if (parent >= 0 && static_cast<std::uint32_t>(parent) < preview_pose_.bone_count) {
                 const glm::vec3 p_joint(preview_pose_.model_space[static_cast<std::size_t>(parent)][3]);
                 if (const auto sp_parent = project_world_to_screen(
@@ -2339,7 +2725,7 @@ void CharacterStudioShell::draw_viewport_panel(
             cpu_ms,
             gpu_ms,
             static_cast<unsigned long long>(renderer_.visibility_statistics().triangles),
-            preview_mesh().skeleton.bones.size(),
+            bones.size(),
             vp_ctx.hit ? " | Hit: " : "",
             vp_ctx.hit ? to_token(vp_ctx.hit->visible.target).data() : "");
     } else {
@@ -2349,7 +2735,7 @@ void CharacterStudioShell::draw_viewport_panel(
             vp_fps,
             cpu_ms,
             static_cast<unsigned long long>(renderer_.visibility_statistics().triangles),
-            preview_mesh().skeleton.bones.size(),
+            bones.size(),
             vp_ctx.hit ? " | Hit: " : "",
             vp_ctx.hit ? to_token(vp_ctx.hit->visible.target).data() : "");
     }
@@ -2480,10 +2866,15 @@ void CharacterStudioShell::process_mcp_commands(
             send_ok(Json{{"tools", Json::array({
                 {{"name", "get_character_summary"}, {"description", "Inspect current character metadata & stats"}},
                 {{"name", "list_project_characters"}, {"description", "List .nanechar.json packages in the project"}},
-                {{"name", "load_character"}, {"description", "Load a project character by path or slug"}},
+                {{"name", "load_character"}, {"description", "Open .nanechar.json or .naneasset.json by path, or a package by slug"}},
                 {{"name", "new_character"}, {"description", "Create a new character template in memory"}},
                 {{"name", "set_workspace_tab"}, {"description", "Switch active workspace (gen|outfit|act|cook)"}},
-                {{"name", "save_character"}, {"description", "Save .nanechar.json package"}},
+                {{"name", "save_character"}, {"description", "Save the character package or the imported model's .nanepose.json"}},
+                {{"name", "set_morph"}, {"description", "Pin an imported morph, or release it with null"},
+                 {"inputSchema", {{"type","object"}, {"properties",{
+                    {"name", {{"type","string"}}},
+                    {"value", {{"type",{"number","null"}}, {"minimum",-1}, {"maximum",1}}}}},
+                    {"required",{"name","value"}}}}},
                 {{"name", "edit_brush_history"}, {"description", "Undo, redo or clear the sculpt or paint layer"},
                  {"inputSchema", {{"type","object"}, {"properties",{
                     {"layer", {{"type","string"}, {"enum",{"sculpt","paint"}}}},
@@ -2496,9 +2887,41 @@ void CharacterStudioShell::process_mcp_commands(
                 {{"name", "ai_generate_acting"}, {"description", "Generate locomotion temperament, voice & dialogue via AI"}},
                 {{"name", "ai_generate_full_character"}, {"description", "Generate full character spec via AI"}},
             })}});
+        } else if ((imported_ || !package_.gnm_head.empty()) && package_dirty_ &&
+                   (call_name == "load_character" || call_name == "new_character" || call_name == "request_quit") &&
+                   (!call_args.contains("discard_changes") || call_args["discard_changes"] != true)) {
+            send_err(-32000, "Save the document or specify discard_changes before leaving this model.");
         } else if (call_name == "get_character_summary") {
-            auto summary = character_summary_json(package_, character_path_, project_directory_,
-                preview_mesh(), active_workspace_, last_cook_verified_);
+            Json summary;
+            if (imported_) {
+                const auto& doc = *imported_;
+                Json clips = Json::array(), morphs = Json::object();
+                for (const auto& clip : preview_clips_) clips.push_back(clip.name);
+                for (const auto& c : doc.controls) {
+                    morphs[c.name] = {{"value", c.value}, {"pinned", c.pinned}};
+                }
+                summary = {
+                    {"slug", doc.name}, {"display_name", package_.identity.display_name},
+                    {"workspace", "imported"}, {"character_path", path_utf8(character_path_)},
+                    {"project_directory", path_utf8(project_directory_)}, {"pose_path", path_utf8(doc.pose_path)},
+                    {"vertex_count", doc.vertex_count}, {"triangle_count", doc.triangle_count},
+                    {"bone_count", doc.skeleton.bones.size()}, {"submesh_count", doc.parts.size()},
+                    {"default_clips", std::move(clips)}, {"morphs", std::move(morphs)},
+                    {"clip", preview_clip_name_}, {"time", preview_time_}, {"paused", preview_paused_},
+                    {"dirty", package_dirty_},
+                };
+            } else {
+                summary = character_summary_json(package_, character_path_, project_directory_,
+                    preview_mesh(), active_workspace_, last_cook_verified_);
+                if (!package_.gnm_head.empty()) {
+                    summary["gnm_head"] = path_utf8(package_.gnm_head);
+                    summary["clip"] = preview_clip_name_;
+                    summary["clips"] = Json::array();
+                    for (const auto& clip : preview_clips_) summary["clips"].push_back(clip.name);
+                    for (const auto& c : package_.morph_controls)
+                        summary["morphs"][c.name] = {{"value", c.value}, {"pinned", c.pinned}};
+                }
+            }
             const auto& vis = renderer_.visibility_statistics();
             summary["preview_render"] = Json{
                 {"pending", preview_rebuild_requested_ || brush_preview_.dirty() || brush_preview_worker_.pending()},
@@ -2510,18 +2933,38 @@ void CharacterStudioShell::process_mcp_commands(
                 {"resident_models", renderer_.resident_editor_model_count()},
             };
             send_ok(summary);
+        } else if (call_name == "set_morph") {
+            if ((!imported_ && package_.morph_controls.empty()) ||
+                !call_args.contains("name") || !call_args["name"].is_string() ||
+                !call_args.contains("value")) {
+                send_err(-32602, "set_morph requires an imported character, name and value.");
+                continue;
+            }
+            auto& controls = imported_ ? imported_->controls : package_.morph_controls;
+            const auto it = std::ranges::find(controls, call_args["name"].get<std::string>(),
+                                               &ImportedCharacter::Control::name);
+            const auto& value = call_args["value"];
+            if (it == controls.end() || (!value.is_null() &&
+                    (!value.is_number() || std::abs(value.get<double>()) > 1.0))) {
+                send_err(-32602, "Unknown morph or weight outside [-1, 1]. Use null to unpin.");
+                continue;
+            }
+            it->pinned = !value.is_null();
+            if (it->pinned) it->value = value.get<float>();
+            mark_package_dirty();
+            send_ok(Json{{"name", it->name}, {"pinned", it->pinned}});
         } else if (call_name == "list_project_characters") {
             refresh_project_characters();
             Json chars_arr = Json::array();
             for (const DiscoveredCharacterEntry& entry : project_characters_) {
                 chars_arr.push_back(Json{
                     {"label", entry.label},
-                    {"path", entry.path.generic_string()},
+                    {"path", path_utf8(entry.path)},
                 });
             }
             send_ok(Json{
-                {"project_directory", project_directory_.generic_string()},
-                {"active_character", character_path_.generic_string()},
+                {"project_directory", path_utf8(project_directory_)},
+                {"active_character", path_utf8(character_path_)},
                 {"characters", chars_arr},
             });
         } else if (call_name == "load_character") {
@@ -2529,7 +2972,7 @@ void CharacterStudioShell::process_mcp_commands(
             const std::string slug_str = call_args.value("slug", std::string{});
             std::filesystem::path target_path;
             if (!path_str.empty()) {
-                target_path = std::filesystem::path(path_str);
+                target_path = std::filesystem::path(std::u8string(path_str.begin(), path_str.end()));
             } else if (!slug_str.empty()) {
                 target_path = default_character_package_path(project_directory_, slug_str);
             } else {
@@ -2541,7 +2984,7 @@ void CharacterStudioShell::process_mcp_commands(
                 send_ok(Json{
                     {"loaded", true},
                     {"slug", package_.identity.slug},
-                    {"path", character_path_.generic_string()},
+                    {"path", path_utf8(character_path_)},
                 });
             } else {
                 send_err(-32000, err);
@@ -2575,6 +3018,8 @@ void CharacterStudioShell::process_mcp_commands(
                 {"slug", package_.identity.slug},
                 {"path", character_path_.generic_string()},
             });
+        } else if (imported_ && call_name != "save_character" && call_name != "request_quit") {
+            send_err(-32601, "This operation is unavailable on a cooked model. Open a .nanechar.json package.");
         } else if (call_name == "set_workspace_tab") {
             const std::string tab_str = call_args.contains("workspace")
                 ? call_args.value("workspace", std::string{})
@@ -2591,7 +3036,7 @@ void CharacterStudioShell::process_mcp_commands(
         } else if (call_name == "save_character") {
             std::string err;
             if (save_character(err)) {
-                send_ok(Json{{"saved", true}, {"path", character_path_.generic_string()}});
+                send_ok(Json{{"saved", true}, {"path", path_utf8(imported_ ? imported_->pose_path : character_path_)}});
             } else {
                 send_err(-32000, err);
             }

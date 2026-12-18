@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(character_studio VERSION 0.1.1 LANGUAGES C CXX)
+project(character_studio VERSION 0.1.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,8 +24,10 @@ add_library(character_studio_authoring STATIC
     src/character_ai_bridge.cpp
     src/character_hair_motion.cpp
     src/character_game_mesh.cpp
+    src/character_gnm_head.cpp
     src/character_blender_hair.cpp
     src/character_package.cpp
+    src/imported_character.cpp
     src/character_paint_projection.cpp
     src/character_strand_groom.cpp
     src/character_surface_picker.cpp
@@ -39,10 +41,14 @@ nane_apply_cxx_warning_flags(character_studio_authoring)
 add_executable(nane_character_studio
     src/character_studio_application.cpp
     src/character_studio_main.cpp
+    src/character_performance.cpp
     src/character_studio_shell.cpp
     resources/nane_character_studio.rc
 )
 target_link_libraries(nane_character_studio PRIVATE nane::ui_kit character_studio_authoring nane::studio)
+if(WIN32)
+    target_link_libraries(nane_character_studio PRIVATE comdlg32)
+endif()
 # A newer local kit must take precedence over any compatibility headers in the SDK.
 target_include_directories(nane_character_studio BEFORE PRIVATE "${NaneUiKit_DIR}/include")
 nane_configure_host(nane_character_studio)

@@ -381,7 +381,7 @@ void CharacterStudioApplication::handle_viewport_interaction(
         if (ctx.left_clicked && ctx.hit) {
             if (ctx.hit->bind_position.y > shell.package().body.height_meters * 0.78F) {
                 shell.focus_camera_face();
-                actions.status_message = "Focused 12-bone facial rig.";
+                actions.status_message = "Focused facial rig.";
                 actions.status_tone = EditorTone::info;
             }
         }
@@ -822,7 +822,8 @@ void CharacterStudioApplication::draw_wardrobe_left(
     toggle("Pauldrons", &pkg.wardrobe.has_pauldrons);
     ImGui::SameLine();
     toggle("Cape", &pkg.wardrobe.has_cape);
-    toggle("3D Beard", &pkg.wardrobe.has_beard);
+    if (pkg.gnm_head.empty()) toggle("3D Beard", &pkg.wardrobe.has_beard);
+    else toggle("Knit collar", &pkg.gnm_knit_collar);
     ImGui::SameLine();
     toggle("Studio Underwear", &pkg.wardrobe.studio_underwear);
     toggle("Occlude Covered Body", &pkg.wardrobe.occlude_covered_body);
@@ -1083,7 +1084,7 @@ void CharacterStudioApplication::draw_acting_left(
         actions.mark_dirty = true;
     }
 
-    kit.section_header(EditorIcon::play, "12 Procedural Motion Clips");
+    kit.section_header(EditorIcon::play, "Animation Clips");
     const auto& clips = shell.preview_clips();
     if (ImGui::BeginChild("##ClipList", ImVec2(-1.0F, 165.0F), ImGuiChildFlags_Borders)) {
         for (const AnimationClip& clip : clips) {
@@ -1446,8 +1447,10 @@ void CharacterStudioApplication::draw_cook_left(
         dry_run_valid_ =
             !mesh.vertices.empty() &&
             !mesh.indices.empty() &&
-            mesh.skeleton.bones.size() == character_total_bone_count +
-                (uses_character_hair_motion(sanitized.wardrobe) ? character_hair_bones.size() : 0U);
+            mesh.skeleton.bones.size() == build_character_skeleton(sanitized).bones.size() +
+                static_cast<std::size_t>(std::ranges::count_if(mesh.skeleton.bones,
+                    [](const auto& b) { return b.name.starts_with("morph:"); })) &&
+            (sanitized.gnm_head.empty() || mesh.skeleton.find_bone_index("morph:jaw_drop") >= 0);
         if (dry_run_valid_) {
             dry_run_summary_ = "Valid dry-run build: " + sanitized.identity.slug +
                 " (" + std::to_string(mesh.vertices.size()) + " verts, " +
@@ -2039,12 +2042,14 @@ void CharacterStudioApplication::print_cli_help() const {
         << "  nane_character_studio [options]\n\n"
         << "General & GUI Options:\n"
         << "  --project <dir>           Target game project directory\n"
-        << "  --character <path|slug>   .nanechar.json path or character slug\n"
+        << "  --character <path|slug>   Editor package, skinned .naneasset.json (GUI), or character slug\n"
         << "  --input <path>            Alias for --character\n"
         << "  --tab <gen|outfit|act|cook> Initial workspace tab (also --workspace)\n"
         << "  --smoke-frames <N>        Run N GUI frames and exit cleanly\n"
         << "  --screenshot <png>        Capture viewport PNG and exit\n"
         << "  --camera-distance <m>     Preview orbit distance (0.35..128 m)\n"
+        << "  --yaw-deg <deg> --pitch-deg <deg>  Preview orbit angles\n"
+        << "  --camera-target-y <m> --camera-target-z <m>  Preview orbit center\n"
         << "  --jaw-open <0..1> --eye-blink <0..1>   Pose the face in the viewport\n"
         << "  --focus-face              Start camera framed closely on the face\n"
         << "  --mcp-stdio               Enable JSON-RPC 2.0 MCP server on stdin/stdout\n\n"

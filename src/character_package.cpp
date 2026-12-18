@@ -1,9 +1,11 @@
 #include "character_package.hpp"
+#include "imported_character.hpp"
 #include "character_paint_projection.hpp"
 
 #include "character_strand_groom.hpp"
 #include "character_hair_motion.hpp"
 #include "character_game_mesh.hpp"
+#include "character_gnm_head.hpp"
 #include "character_blender_hair.hpp"
 #include "character_wardrobe.hpp"
 #include "cooked_audio_asset.hpp"
@@ -2316,6 +2318,16 @@ void sanitize_character_package(CharacterPackage& p) noexcept {
     }
 }
 
+bool ImportedCharacter::save_pose(std::string& error) const {
+    Json weights = Json::object();
+    for (const auto& channel : controls) {
+        if (channel.pinned) weights[channel.name] = channel.value;
+    }
+    const Json doc = {{"schema", "nane.character_pose"}, {"version", 1},
+                      {"model", name}, {"weights", std::move(weights)}};
+    return write_text_file_atomic(pose_path, doc.dump(2) + "\n", error);
+}
+
 bool load_character_package_file(
     const std::filesystem::path& path,
     CharacterPackage& out_package,
@@ -2355,8 +2367,36 @@ bool load_character_package_file(
         path.stem().stem().string(), "Character");
     pkg.extra_root_json = extract_unknown_keys_json(
         doc,
-        {"schema", "version", "identity", "body", "sculpt_strokes",
+        {"schema", "version", "identity", "body", "gnm_head", "gnm_knit_collar", "gnm_two_view", "morph_pins", "sculpt_strokes",
          "wardrobe", "paint_strokes", "voice", "acting", "dialogue"});
+
+    if (doc.contains("gnm_head")) {
+        if (!doc["gnm_head"].is_string()) { error = "Expected a GNM model path."; return false; }
+        const auto& file = doc["gnm_head"].get_ref<const std::string&>();
+        const auto relative = std::filesystem::path(std::u8string(file.begin(), file.end()));
+        if (relative.has_root_path() || !ImportedCharacter::accepts(relative) ||
+            file.find('\0') != std::string::npos) {
+            error = "Expected a relative .naneasset.json GNM head path.";
+            return false;
+        }
+        pkg.gnm_head = (std::filesystem::absolute(path).parent_path() / relative).lexically_normal();
+        pkg.gnm_knit_collar = !doc.contains("gnm_knit_collar") || doc["gnm_knit_collar"] == true;
+        pkg.gnm_two_view = doc.contains("gnm_two_view") && doc["gnm_two_view"] == true;
+        if (doc.contains("morph_pins")) {
+            const auto& pins = doc["morph_pins"];
+            if (!pins.is_object() || pins.size() > max_skeleton_bones) {
+                error = "Expected a map of facial weights.";
+                return false;
+            }
+            for (const auto& [name, weight] : pins.items()) {
+                if (name.empty() || !weight.is_number() || std::abs(weight.get<double>()) > 1.) {
+                    error = "Invalid facial weight.";
+                    return false;
+                }
+                pkg.morph_controls.push_back({0, name, name, weight.get<float>(), true});
+            }
+        }
+    }
 
     if (doc.contains("identity") && doc["identity"].is_object()) {
         const Json& id = doc["identity"];
@@ -2607,9 +2647,10 @@ bool load_character_package_file(
     return true;
 }
 
-bool save_character_package_file(
+static bool write_character_package(
     const std::filesystem::path& path,
     const CharacterPackage& input_package,
+    const std::filesystem::path& final_path,
     std::string& error) {
     CharacterPackage p = input_package;
     sanitize_character_package(p);
@@ -2793,9 +2834,29 @@ bool save_character_package_file(
         {"acting", std::move(acting_json)},
         {"dialogue", std::move(dialogue_json)},
     };
+    if (!p.gnm_head.empty()) {
+        std::error_code ec;
+        const auto relative = std::filesystem::relative(p.gnm_head, std::filesystem::absolute(final_path).parent_path(), ec);
+        if (ec || relative.empty()) {
+            error = "Cannot resolve the head relative to " + utf8_from_path(final_path);
+            return false;
+        }
+        const auto bytes = relative.generic_u8string();
+        root["gnm_head"] = std::string(bytes.begin(), bytes.end());
+        root["gnm_knit_collar"] = p.gnm_knit_collar;
+        if (p.gnm_two_view) root["gnm_two_view"] = true;
+        for (const auto& c : p.morph_controls) {
+            if (c.pinned) root["morph_pins"][c.name] = c.value;
+        }
+    }
     merge_extra_object(root, p.extra_root_json);
 
     return write_text_file_atomic(path, root.dump(2) + "\n", error);
+}
+
+bool save_character_package_file(const std::filesystem::path& path,
+                                 const CharacterPackage& package, std::string& error) {
+    return write_character_package(path, package, path, error);
 }
 
 bool load_or_create_character_package(
@@ -3796,7 +3857,7 @@ static void emit_portrait_eye_shell(MeshBuilder& mesh, const TemplatePart& carri
     }
 }
 
-CharacterMeshBuildResult build_character_mesh(const CharacterPackage& input_pkg) {
+static CharacterMeshBuildResult build_character_body(const CharacterPackage& input_pkg) {
     CharacterPackage pkg = input_pkg;
     sanitize_character_package(pkg);
 
@@ -3869,6 +3930,15 @@ CharacterMeshBuildResult build_character_mesh(const CharacterPackage& input_pkg)
                 bones[43].model_pos.z - 0.04F * hs,
                 result.head_skin_patches,
                 [&](const TemplateCorner& c0, const TemplateCorner& c1, const TemplateCorner& c2) noexcept {
+                    if (!pkg.gnm_head.empty()) {
+                        const float cut = bones[5].model_pos.y + .004F * h;
+                        if (std::min({eval.positions[c0.vid].y, eval.positions[c1.vid].y,
+                                      eval.positions[c2.vid].y}) > cut) return false;
+                        // Keep a continuous strip for the shared neck contour even
+                        // when a high collar would normally hide some of this skin.
+                        if (std::max({eval.positions[c0.vid].y, eval.positions[c1.vid].y,
+                                      eval.positions[c2.vid].y}) >= cut - .022F * h) return true;
+                    }
                     if (portrait && static_cast<TemplateRegion>(c0.region) == TemplateRegion::inner_mouth) return false;
                     return !wardrobe_out.covered_body[c0.vid] ||
                            !wardrobe_out.covered_body[c1.vid] ||
@@ -3909,7 +3979,7 @@ CharacterMeshBuildResult build_character_mesh(const CharacterPackage& input_pkg)
             end_submesh(std::move(skin_sub));
         }
 
-        if (pkg.body.detail_tier == CharacterDetailTier::high) {
+        if (pkg.gnm_head.empty() && pkg.body.detail_tier == CharacterDetailTier::high) {
             // The dental arches track the original avatar's morphed oral cage.
             // Upper teeth ride the skull, lower teeth and the tongue ride the jaw.
             const auto& mouth = portrait_materials().mouth;
@@ -3939,7 +4009,7 @@ CharacterMeshBuildResult build_character_mesh(const CharacterPackage& input_pkg)
         }
 
         // ---- Submesh 1: Two-Shell Glossy Eyes (Inner Iris/Sclera + Outer Cornea Dome) ----
-        {
+        if (pkg.gnm_head.empty()) {
             PbrMaterial eye_mat{};
             eye_mat.base_color = glm::vec4(1.0F);
             eye_mat.metallic = 0.0F;
@@ -4111,7 +4181,8 @@ CharacterMeshBuildResult build_character_mesh(const CharacterPackage& input_pkg)
         }
 
         // ---- Submesh 4: Vendor-Agnostic 3D Micro-Strand Hair, Eyebrows, Eyelashes & Beard ----
-        {
+        if (pkg.gnm_head.empty() || (pkg.wardrobe.hair_style != HairStyle::short_crop &&
+                                      pkg.wardrobe.hair_style != HairStyle::bald)) {
             const CharacterGroomInputs groom_in =
                 build_groom_inputs_from_template(pkg, *tpl, eval, result.head_skin_patches,
                     mb.vertices, mb.skin_vertices, mb.indices);
@@ -4215,6 +4286,19 @@ CharacterMeshBuildResult build_character_mesh(const CharacterPackage& input_pkg)
     }
 
     return result;
+}
+
+CharacterMeshBuildResult build_character_mesh(const CharacterPackage& input_pkg) {
+    auto mesh = build_character_body(input_pkg);
+    if (input_pkg.gnm_head.empty()) return mesh;
+    auto pkg = input_pkg;
+    sanitize_character_package(pkg);
+    CharacterHeadBinding head;
+    CharacterCookReport report;
+    std::string error;
+    if (!bind_gnm_head(pkg, mesh, {}, head, report, error)) return {};
+    apply_sculpt_strokes_to_mesh(pkg.sculpt_strokes, mesh.vertices, head.vertex_prefix);
+    return mesh;
 }
 
 // ============================================================================
@@ -5701,16 +5785,21 @@ template <typename EvalFn>
     clip.looping = looping;
 
     const bool portrait = has_portrait_rig(skeleton);
+    const bool openxr = skeleton.find_bone_index("morph:jaw_drop") >= 0;
     const std::size_t bone_n = std::min<std::size_t>(skeleton.bones.size(),
-        portrait ? character_high_bone_count : character_total_bone_count);
+        openxr ? max_skeleton_bones : (portrait ? character_high_bone_count : character_total_bone_count));
     const std::uint32_t sample_intervals = (std::max)(
         2U,
         static_cast<std::uint32_t>(std::lround(duration_seconds * 30.0F)));
     const std::size_t sample_count = static_cast<std::size_t>(sample_intervals) + 1U;
 
-    std::array<BoneAnimationTrack, character_high_bone_count> bone_tracks{};
-    std::array<bool, character_high_bone_count> track_rot_enabled{};
-    std::array<bool, character_high_bone_count> track_trans_enabled{};
+    std::array<BoneAnimationTrack, max_skeleton_bones> bone_tracks{};
+    std::array<bool, max_skeleton_bones> track_rot_enabled{};
+    std::array<bool, max_skeleton_bones> track_trans_enabled{};
+    if (openxr) {
+        for (std::size_t b = character_total_bone_count; b < bone_n; ++b)
+            track_trans_enabled[b] = skeleton.bones[b].name.starts_with("morph:");
+    }
 
     if (bone_n > 1U) {
         track_trans_enabled[1U] = true;
@@ -5786,6 +5875,17 @@ template <typename EvalFn>
 
         const HumanPoseSpec spec = eval_fn(t, u);
         solve_human_pose(skeleton, metrics, spec, pose);
+        if (openxr) {
+            FacialPreviewParams face{};
+            face.eye_blink = spec.blink;
+            face.jaw_open = spec.jaw_open;
+            face.smile = spec.smile;
+            face.lip_round = spec.lip_round;
+            face.upper_lip_raise = spec.lip_upper_raise;
+            face.brow_raise = spec.brow_lift;
+            face.eye_look = glm::vec2(spec.gaze_deg.x / 20.F, spec.gaze_deg.y / 14.F);
+            apply_gnm_expression(skeleton, face, pose);
+        }
         for (std::size_t b = 0U; b < bone_n; ++b) {
             if (track_rot_enabled[b]) {
                 glm::quat q = glm::normalize(pose.local[b].rotation);
@@ -5806,6 +5906,9 @@ template <typename EvalFn>
 
     clip.tracks.reserve(character_total_bone_count);
     for (std::size_t b = 0U; b < bone_n; ++b) {
+        if (openxr && skeleton.bones[b].name.starts_with("morph:") &&
+            std::ranges::all_of(bone_tracks[b].translations, [](const auto& k) { return k.value.x == 0.F; }))
+            continue;
         if (track_rot_enabled[b] || track_trans_enabled[b]) {
             clip.tracks.push_back(std::move(bone_tracks[b]));
         }
@@ -6601,6 +6704,11 @@ void apply_facial_preview_pose(
     const float brow = std::clamp(facial.brow_raise, 0.0F, 1.0F);
     const float blink = std::clamp(facial.eye_blink, 0.0F, 1.0F);
 
+    if (skeleton.find_bone_index("morph:jaw_drop") >= 0) {
+        apply_gnm_expression(skeleton, facial, in_out_pose);
+        return;
+    }
+
     add_rot("Jaw", {jaw_open_angle(skeleton, jaw), 0.0F, 0.0F});
     add_trans("Lip_Upper", {0.0F, facial.upper_lip_raise * 0.006F, facial.lip_round * 0.008F});
     add_trans("Lip_Lower", {0.0F, -jaw * 0.0025F, facial.lip_round * 0.008F});
@@ -6889,13 +6997,14 @@ static bool cook_character_package(
     const auto staging_dir = asset_root / model_directory;
     // Save source snapshot of the .nanechar.json inside source/<slug>.nanechar.json
     const std::string source_rel = "source/" + slug + ".nanechar.json";
-    if (!save_character_package_file((staging_dir / source_rel).make_preferred(), pkg, error)) {
+    if (!write_character_package((staging_dir / source_rel).make_preferred(), pkg,
+                                  project_assets / model_directory / source_rel, error)) {
         return false;
     }
     ++report.cooked_file_count;
 
     // 1. Build the selected skeleton, mesh and material maps.
-    CharacterMeshBuildResult mesh = build_character_mesh(pkg);
+    CharacterMeshBuildResult mesh = build_character_body(pkg);
     if (mesh.vertices.empty() || mesh.indices.empty() || mesh.submeshes.empty()) {
         error = "Procedural character mesh produced zero geometry.";
         return false;
@@ -6903,6 +7012,15 @@ static bool cook_character_package(
     auto baked_textures = bake_character_textures(
         pkg, mesh, options.texture_resolution);
     prepare_character_game_mesh(mesh, baked_textures, pkg.body.detail_tier);
+
+    CharacterHeadBinding head;
+    const auto first_head_part = mesh.submeshes.size();
+    if (!pkg.gnm_head.empty()) {
+        if (!bind_gnm_head(pkg, mesh, staging_dir, head, report, error, baked_textures)) return false;
+        apply_sculpt_strokes_to_mesh(pkg.sculpt_strokes, mesh.vertices, head.vertex_prefix);
+        if (!write_bytes_file_atomic(staging_dir / "mesh" / "head.nanemorph", head.morphs, error)) return false;
+        ++report.cooked_file_count;
+    }
 
     report.vertex_count = static_cast<std::uint32_t>(mesh.vertices.size());
     report.triangle_count = static_cast<std::uint32_t>(mesh.indices.size() / 3U);
@@ -6925,6 +7043,13 @@ static bool cook_character_package(
     Json submesh_array = Json::array();
     for (std::size_t si = 0U; si < mesh.submeshes.size(); ++si) {
         const CharacterSubmeshBuild& sub = mesh.submeshes[si];
+        if (si >= first_head_part) {
+            const auto& material = head.materials[si - first_head_part];
+            submesh_array.push_back({{"name", sub.name}, {"first_index", sub.first_index},
+                {"index_count", sub.index_count}, {"material_index", sub.material_index}, {"material", material}});
+            materials_array.push_back(material);
+            continue;
+        }
         const std::string& slot = mesh.submeshes[sub.material_index].name;
         Json part{
             {"name", sub.name}, {"first_index", sub.first_index}, {"index_count", sub.index_count},
@@ -7045,6 +7170,7 @@ static bool cook_character_package(
     // 4. Write all animations (.naneanim)
     std::vector<AnimationClip> clips =
         generate_character_animation_clips(pkg, mesh.skeleton);
+    for (auto& take : head.clips) clips.push_back(std::move(take));
 
     // 5. Write voice WAV + .naneaudio.json AND extract spoken facial clips
     std::vector<std::filesystem::path> staged_audio_rel;
@@ -7091,7 +7217,24 @@ static bool cook_character_package(
     }
 
     Json anims_array = Json::array();
-    for (const AnimationClip& clip : clips) {
+    for (AnimationClip& clip : clips) {
+        // Keep authoring clips intact so unpinning immediately restores the animation.
+        if (!preview && !pkg.gnm_head.empty()) {
+            for (const auto& c : pkg.morph_controls) {
+                if (!c.pinned) continue;
+                const std::string name = "morph:" + c.name;
+                const auto slot = mesh.skeleton.find_bone_index(name);
+                if (slot < 0) { error = "Missing pinned morph " + c.name; return false; }
+                auto it = std::ranges::find(clip.tracks, name, &BoneAnimationTrack::bone_name);
+                if (it == clip.tracks.end()) {
+                    auto& track = clip.tracks.emplace_back();
+                    track.bone_name = name;
+                    track.bone_index = slot;
+                    it = clip.tracks.end() - 1;
+                }
+                it->translations = {{0.F, glm::vec3(c.value, 0.F, 0.F)}};
+            }
+        }
         const std::string clip_slug = sanitize_character_slug(clip.name);
         const std::string anim_rel = "animations/" + clip_slug + ".naneanim";
         if (!write_cooked_anim_file((staging_dir / anim_rel).make_preferred(), clip, error)) {
@@ -7178,6 +7321,11 @@ static bool cook_character_package(
         model_json["attribution"] = "Facial form, relief and portrait mapping adapted from Infinite, 3D Head Scan by Lee Perry-Smith, "
             "https://www.triplegangers.com/ (CC BY 3.0, https://creativecommons.org/licenses/by/3.0/).";
     }
+    if (!head.morphs.empty()) {
+        model_json["morphs"] = "mesh/head.nanemorph";
+        model_json["skinned_lods"] = false;
+        model_json["generate_lods"] = false;
+    }
     if (!write_text_file_atomic(
             (staging_dir / asset_json_rel).make_preferred(), model_json.dump(2) + "\n", error)) {
         return false;
@@ -7185,7 +7333,8 @@ static bool cook_character_package(
     // Run the same preparation as the runtime against the published material
     // definitions. The private staging directory keeps mesh and weight remaps
     // together until every level and the descriptor are ready to publish.
-    {
+    // NMR1 is indexed by the original vertex ID. LOD preparation would reorder it.
+    if (head.morphs.empty()) {
         auto loaded = load_cooked_model_asset(asset_root, model_directory / asset_json_rel);
         if (!loaded) { error = loaded.error().message; return false; }
         auto geometry = std::move(loaded).value();
@@ -7419,11 +7568,14 @@ bool verify_cooked_character_outputs(
         error = "Model verification failed: " + model_res.error().message;
         return false;
     }
-    if (model_res.value().skeleton.bones.size() != report.bone_count ||
-        (report.bone_count != character_total_bone_count &&
-         report.bone_count != character_total_bone_count + character_hair_bones.size() &&
-         report.bone_count != character_high_bone_count &&
-         report.bone_count != character_high_bone_count + character_hair_bones.size())) {
+    const auto& bones = model_res.value().skeleton.bones;
+    const auto rig_size = static_cast<std::size_t>(std::ranges::count_if(
+        bones, [](const auto& b) { return !b.name.starts_with("morph:"); }));
+    if (bones.size() != report.bone_count ||
+        (rig_size != character_total_bone_count &&
+         rig_size != character_total_bone_count + character_hair_bones.size() &&
+         rig_size != character_high_bone_count &&
+         rig_size != character_high_bone_count + character_hair_bones.size())) {
         error = "Unexpected character skeleton size: " +
             std::to_string(model_res.value().skeleton.bones.size());
         return false;

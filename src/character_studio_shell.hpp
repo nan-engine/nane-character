@@ -3,6 +3,7 @@
 #include "audio_engine.hpp"
 #include "character_ai_bridge.hpp"
 #include "character_hair_motion.hpp"
+#include "imported_character.hpp"
 #include "character_surface_picker.hpp"
 #include <nane/ui_kit.hpp>
 #include "fly_camera.hpp"
@@ -341,6 +342,7 @@ private:
         none = 0U,
         switch_character = 1U,
         create_new = 2U,
+        close = 3U,
     };
 
     struct PendingMcpCommand {
@@ -467,6 +469,18 @@ private:
     int new_char_role_ = 0;
 
     CharacterPackage package_{};
+    std::optional<ImportedCharacter> imported_{};
+    std::array<char, 128> morph_filter_{};
+    [[nodiscard]] const CookedSkeletonAsset& active_skeleton() const noexcept {
+        return imported_ ? imported_->skeleton : preview_mesh().skeleton;
+    }
+    void request_open(const std::filesystem::path&, ICharacterStudioTool&);
+    void choose_document(ICharacterStudioTool&, bool link_head = false);
+    void draw_model_inspector();
+    void draw_morph_editor();
+    void draw_model_timeline();
+    void sample_imported_pose();
+    void leave_import();
     CharacterSurfacePicker preview_surface_;
     std::vector<AnimationClip> preview_clips_{};
     CharacterHairMotion hair_motion_{};

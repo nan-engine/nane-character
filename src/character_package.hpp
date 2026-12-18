@@ -344,8 +344,21 @@ struct CharacterDialogueSpec {
     std::vector<DialogueNodeSpec> nodes{};
 };
 
+struct CharacterMorphControl {
+    std::size_t bone{};
+    std::string name;
+    std::string label;
+    float value{};
+    bool pinned{};
+};
+
 struct CharacterPackage {
     std::uint32_t version = character_package_version;
+    // Resolved on load. A linked head is a source component of the normal character.
+    std::filesystem::path gnm_head{};
+    bool gnm_knit_collar{true};
+    bool gnm_two_view{};
+    std::vector<CharacterMorphControl> morph_controls{};
     CharacterIdentity identity{};
     CharacterBodyParams body{};
     std::vector<SculptStrokeRecord> sculpt_strokes{};

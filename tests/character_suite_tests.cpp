@@ -1,5 +1,6 @@
 #include "character_ai_bridge.hpp"
 #include "character_package.hpp"
+#include "imported_character.hpp"
 #include "character_hair_motion.hpp"
 #include "motion_matching.hpp"
 #include "character_paint_projection.hpp"
@@ -445,6 +446,33 @@ bool test_clips_facial_rig_and_bilingual_voice_synth() {
         glm::length(open_pose.model_space[38][1] - closed_pose.model_space[38][1]);
     NANE_EXPECT(diff > 0.001F, "12-bone facial rig must measurably transform Jaw bone");
 
+    // The editor's usual facial controls must reach linked OpenXR channels,
+    // even when the original locomotion clip has only the body rig.
+    auto extended = mesh.skeleton;
+    const auto slot = extended.bones.size();
+    extended.bones.emplace_back().name = "morph:jaw_drop";
+    extended.bones.emplace_back().name = "morph:lip_corner_puller_l";
+    nane::evaluate_character_preview_pose(extended, clips, "idle", .25F, f_open, open_pose);
+    NANE_EXPECT(open_pose.skin_matrices[slot][3].x > .5F &&
+                open_pose.skin_matrices[slot + 1][3].x > .5F, "Missing OpenXR expression");
+    {
+        ScopedTempDir tmp("studio_head_link");
+        const auto package_path = tmp.dir / "characters/actor.nanechar.json";
+        pkg.gnm_head = tmp.dir / "assets/actor.naneasset.json";
+        pkg.gnm_knit_collar = false;
+        pkg.gnm_two_view = true;
+        pkg.morph_controls = {{slot, "jaw_drop", "Jaw", .37F, true},
+                              {slot + 1, "lip_corner_puller_l", "Smile", .4F, false}};
+        std::string error;
+        nane::CharacterPackage restored;
+        NANE_EXPECT(nane::save_character_package_file(package_path, pkg, error) &&
+                    nane::load_character_package_file(package_path, restored, error), error);
+        NANE_EXPECT(restored.gnm_head.lexically_normal() == pkg.gnm_head.lexically_normal() &&
+                    !restored.gnm_knit_collar && restored.gnm_two_view && restored.morph_controls.size() == 1 &&
+                    restored.morph_controls[0].name == "jaw_drop" &&
+                    restored.morph_controls[0].value == .37F, "Character lost its linked head or saved transient weights");
+    }
+
     // Bilingual EN + RU formant synthesis
     const auto speech_en = nane::synthesize_dialogue_speech(
         "en_line", "Welcome to the bunker, ranger!", pkg.voice, mesh.skeleton, 42ULL);
@@ -492,6 +520,37 @@ bool test_offline_ai_and_full_cook_roundtrip() {
                "Cooked model asset must reload 50-bone skeleton");
     NANE_EXPECT(model_res.value().animations.size() >= 12U,
                "Cooked model asset must reload >= 12 animation clips");
+
+    nane::ImportedCharacter imported;
+    const auto model_path = asset_root / report.model_asset_relative;
+    NANE_EXPECT(imported.load(model_path, err), err);
+    NANE_EXPECT(imported.root == std::filesystem::absolute(asset_root).lexically_normal() &&
+                imported.model == report.model_asset_relative.generic_string() &&
+                imported.vertex_count == model_res.value().vertices.size() &&
+                imported.triangle_count == model_res.value().indices.size() / 3U &&
+                imported.skeleton.bones.size() == model_res.value().skeleton.bones.size() &&
+                imported.materials.size() == model_res.value().materials.size() &&
+                imported.clips.size() == model_res.value().animations.size(),
+                "Editor import must use the original cooked model, including nested asset paths");
+    NANE_EXPECT(!nane::ImportedCharacter::accepts("hero.nanechar.json") &&
+                nane::ImportedCharacter::accepts("hero.NANEASSET.JSON") &&
+                !std::filesystem::exists(imported.pose_path),
+                "Import must distinguish editable packages and never write during open");
+    {
+        nane::SkeletonPose pose{};
+        pose.bone_count = 2U;
+        pose.local[0].translation.x = .15F;
+        pose.local[1].translation.x = .25F;
+        imported.controls = {{0, "left", "Left", .8F, false}, {1, "right", "Right", .7F, true}};
+        imported.apply_controls(pose);
+        NANE_EXPECT(pose.local[0].translation.x == .15F && pose.local[1].translation.x == .7F,
+                    "Only pinned weights can override an animation");
+        NANE_EXPECT(imported.save_pose(err), err);
+        NANE_EXPECT(imported.pose_path != model_path && std::filesystem::exists(imported.pose_path) &&
+                    nane::load_cooked_model_asset(asset_root, report.model_asset_relative),
+                    "Saving a pose must leave the cooked model readable");
+        std::filesystem::remove(imported.pose_path);
+    }
 
     const auto& loaded_clips = model_res.value().animations;
     NANE_EXPECT(std::count_if(loaded_clips.begin(), loaded_clips.end(), [](const auto& c) {

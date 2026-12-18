@@ -13,6 +13,40 @@ All character workflows live in a single native executable (`nane_character_stud
 | **3. Acting, Voice & Dialogue** | `act` / `acting` / `dialogue` / `3` | Acting AI, locomotion & temperament controls, procedural keyframe clip inspector (`idle`, `walk`, `run`, `greet`, `alert`), FACS facial expression preview (`neutral`, `friendly`, `suspicious`, `happy`, `angry`, `focused`), bilingual EN/RU formant voice synthesizer + real-time SDL audio playback & WAV export, branching dialogue node & choice editor |
 | **4. Cook & Verify** | `cook` / `export` / `verify` / `4` | Live package dependency & topology summary, tier-native texture resolution or an explicit size up to 4096, selective output toggles (`--no-voice`, `--no-prefabs`, `--no-loc`), publish into `<project>/assets/` (model, materials, textures, animation clips, voice, dialogue, prefabs and localization), and loader round-trip verification (`VERIFIED`) |
 
+## Link a fitted GNM head to an editable character
+
+Open an ordinary `.nanechar.json` package and select **Link GNM Head**. Choose a fitted GNM v4 portrait with the OpenXR NMR1 palette, Head and Chest joints and sibling material files. Save the package next to the project. Keep the source portrait and its dependencies in place. The package stores a relative `gnm_head` path. A project with `assets/hero.naneasset.json` and `characters/hero.nanechar.json` also opens the linked package when the selected portrait matches the saved reference.
+
+Anatomy controls deform the linked head on the native body. Wardrobe controls regenerate the clothes. Short Crop uses the portrait hair. For portraits with a ribbed shirt, **Knit collar** adds it to the jacket, coat or hoodie. The **Acting & Dialogue** workspace lists portrait takes alongside locomotion. Expand **OpenXR facial channels** to pin individual weights. Save persists the pins and Cook bakes them into exported clips. The original portrait is unchanged. Automatic LOD remapping is disabled for these models because the morph stream depends on original vertex order. Ordinary unlinked characters keep their regular LOD pipeline.
+
+The editor joins the head and body along a shared neck contour. For a two-view fit with stretched color under the chin, set `"gnm_two_view": true` in the package next to `gnm_head`. This rebuilds the underside of the chin from the portrait's skin detail during preview and cooking. Linking a different head resets the option.
+
+## Open a cooked character in the editor
+
+Use **Import**, **Ctrl+O**, or drop a skinned `.naneasset.json` onto the studio window. Keep its mesh, skeleton, animations, materials, textures and optional NMR1 file in the original asset tree. You can also launch directly with `nane_character_studio.exe --project C:\Game --character C:\Game\assets\actors\hero.naneasset.json --focus-face`. Use a NaneTools SDK with `load_model_with_morphs` and the NMR1 skinning shader.
+
+The editor shows the original geometry, material slots, clips and available morph controls. Right-drag to orbit, middle-drag to pan, use the wheel to zoom, **F** to frame the mesh and **G** to focus on the face. Select a clip, press **Space** or drag the timeline. Moving a morph slider pins its weight over the animation. Uncheck it to resume following the clip. **Save Pose** or **Ctrl+S** saves pins beside the model in `hero.nanepose.json`. The editor restores those pins on open. This leaves game assets unchanged. Procedural generation, sculpting, painting and cooking require the source `.nanechar.json` package. Separate performance voice tracks play in performance mode.
+
+With `--mcp-stdio`, call `load_character` with the model path, inspect `get_character_summary`, then call `set_morph` with a name and a weight between -1 and 1 (or null to release). `save_character` returns the pose path for imported models.
+
+## Performance playback
+
+Use a NaneTools SDK built with the NMR1 skinning shader and loader for performances that use morph targets. Start a cooked performance with `nane_character_studio.exe --performance scene.json`. Paths for `model` and optional `voice` are relative to an `assets` directory next to the scene. The player selects `clip` by name and uses the first clip if omitted. This scene plays a single voice line.
+
+```json
+{
+  "model": "actor.naneasset.json",
+  "clip": "Take",
+  "voice": "take.wav",
+  "target": [0, 1.6, 0.08],
+  "distance": 0.8,
+  "fov": 31,
+  "lights": [{"at": [0.7, 2.1, 0.65], "power": 9, "color": [1, 0.86, 0.75]}]
+}
+```
+
+Space pauses, R restarts, left-drag orbits, the wheel zooms and Esc closes the player. The optional camera `push` in metres and `arc` in degrees ease in and return over the clip. Use `--once` for one pass, `--mute` to silence the voice bus and `--validation` for Vulkan diagnostics. Use `--frames-dir <empty-directory> --frames 30 --start 0 --scale 2` for a silent offscreen PNG sequence sampled at the scene's `fps` (default 30). Capture uses the same animated model and camera as playback. It supports integer scales from 1 to 3 up to 4096 pixels per axis. Mux the original voice separately. This mode opens cooked assets independently of the editable character packages.
+
 ## Quick Launch
 
 ```cmd
@@ -171,6 +205,16 @@ Pass `--mcp-stdio` to expose JSON-RPC 2.0 MCP tools on stdin/stdout (`serverInfo
 
 ## Build and distribution
 
-Build on Windows x64 with Visual Studio 2022 Desktop development with C++, CMake and the Release [NaneTools SDK](https://github.com/nan-engine/nane/blob/main/docs/ENGINE_MODULES.md). Run `scripts\build_windows.cmd` from this repository. The application and its private runtime are in `build\windows-release\bin`. Open the studio directly or select it in Nain Launcher.
+The Windows x64 ZIP includes the runtime. Extract the entire archive and start `nane_character_studio.exe` or install it from Nain Launcher.
+
+Source builds require Visual Studio 2022 Desktop development with C++, CMake and the Release NaneTools SDK with [NMR1 morph support](https://github.com/nan-engine/nane/blob/ba7576242b5d8589c47b0519c61115bb8e03a407/docs/CHARACTER_MORPHS.md). Character Studio 0.1.2 uses [nane ba75762](https://github.com/nan-engine/nane/tree/ba7576242b5d8589c47b0519c61115bb8e03a407). The stock 0.1.16 SDK predates that API. With the matching engine checkout built in a sibling `nane` directory, run these commands from the Character Studio repository in a Windows command prompt.
+
+```cmd
+cmake --install ..\nane\build\windows-release --component NaneTools --prefix "%LOCALAPPDATA%\nane\SDK\character-0.1.2\windows-release"
+set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\character-0.1.2\windows-release\cmake"
+scripts\build_windows.cmd
+```
+
+The application and its private runtime are in `build\windows-release\bin`.
 
 To distribute a tagged build, put the application EXE, DLLs, resource directories and licenses at the root of `nane-character-windows-x64.zip` and attach it to the matching GitHub Release.
