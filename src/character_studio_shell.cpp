@@ -1,4 +1,6 @@
 #include "character_studio_shell.hpp"
+#include "studio_grid.hpp"
+#include "studio_widgets.hpp"
 
 #include "icon_system.hpp"
 #include "png_encoder.hpp"
@@ -868,13 +870,25 @@ int CharacterStudioShell::run(
             prev_clock = frame_begin;
         }
 
+        if (stage_ready_ && !submitted_scene_revision_) {
+            SceneTransform transform{};
+            std::string error;
+            if (!renderer_.prepare_editor_model(stage_dir_.dir, studio::stage_asset(show_grid_), transform, error)) {
+                stage_ready_ = false;
+                set_grid_visible(show_grid_);
+                std::cerr << "Studio stage: " << error << '\n';
+                set_status("Grid fallback: " + error, EditorTone::warning);
+            }
+        }
         const auto view = preview_scene_.build_render_view(
             scene_instances_, scene_models_, scene_lights_);
         if (view.revision != submitted_scene_revision_) {
             std::string scene_err;
             const auto asset_root = imported_ ? imported_->root : preview_temp_dir_.dir / "assets";
-            if (!renderer_.update_editor_scene(view, asset_root, scene_err) &&
-                !scene_err.empty()) {
+            const bool submitted = renderer_.update_editor_scene(view, asset_root, scene_err);
+            // A resident studio floor alone does not make a character available for picking.
+            preview_available_ = submitted && renderer_.inspect_rendered_node(preview_node_id_).has_model_draw;
+            if (!submitted && !scene_err.empty()) {
                 preview_error_ = scene_err;
                 set_status("Preview scene load error: " + scene_err, EditorTone::danger);
             }
@@ -939,10 +953,11 @@ int CharacterStudioShell::run(
         ++rendered_frames_;
 
         if (!screenshot_output_path_.empty()) {
-            const std::size_t expected_textures = imported_ ? 0U : preview_mesh().submeshes.size() * 3U;
+            const std::size_t expected_textures = (imported_ ? 0U : preview_mesh().submeshes.size() * 3U) +
+                (stage_ready_ ? 2U : 0U);
             const bool assets_ready =
                 rendered_frames_ >= (imported_ ? 40U : 12U) &&
-                renderer_.resident_editor_model_count() > 0U &&
+                preview_available_ &&
                 renderer_.resident_editor_texture_count() >= expected_textures;
             if (!screenshot_requested_once_ && (assets_ready || rendered_frames_ >= 45U)) {
                 screenshot_requested_once_ = renderer_.request_screenshot();
@@ -1052,7 +1067,11 @@ void CharacterStudioShell::initialize_gui(
     }
     update_window_title();
     main_window_id_ = SDL_GetWindowID(window_.handle);
+    // SDL on Windows uses the first icon group in this EXE, as does Explorer.
+    // A bundled SDK can carry an older copy of the tool artwork.
+#ifndef _WIN32
     apply_window_builtin_icon(window_.handle, BuiltinIconKind::character_studio);
+#endif
 
     LightingSettings studio_lighting{};
     studio_lighting.dynamic = false;
@@ -1095,7 +1114,10 @@ void CharacterStudioShell::initialize_gui(
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigDpiScaleFonts = true;
 
-    ui_kit_.initialize();
+    ui_kit_.initialize(16.f);
+    ui_kit_.set_compact(true);
+    studio::apply_theme();
+    SDL_SetWindowMinimumSize(window_.handle, 960, 640);
 
     if (!RenderGui::initialize_platform(window_.handle)) {
         throw std::runtime_error("ImGui_ImplSDL3_InitForVulkan failed.");
@@ -1109,13 +1131,22 @@ void CharacterStudioShell::initialize_gui(
     scene_models_.reserve(8U);
     scene_lights_.reserve(8U);
 
-    // Build clean 3-point front portrait studio lighting scene on a slate turntable plinth.
+    // Keep the studio floor in the preview scene so the depth buffer masks it at the feet.
     preview_scene_ = SceneDocument{};
-    const SceneNodeId floor_id = preview_scene_.create_node("StudioPlinth", SceneNodeKind::ground);
-    if (auto n = preview_scene_.node(floor_id)) {
+    stage_ready_ = stage_dir_.create("nane_studio_stage", err) && studio::write_stage(stage_dir_.dir, err);
+    if (!stage_ready_) set_status("Grid fallback: " + err, EditorTone::warning);
+    stage_id_ = preview_scene_.create_node("StudioStage", SceneNodeKind::model);
+    if (auto n = preview_scene_.node(stage_id_)) {
+        n->get().asset_path = studio::stage_asset(show_grid_);
+        n->get().visible = stage_ready_;
+    }
+    floor_id_ = preview_scene_.create_node("StudioPlinth", SceneNodeKind::ground);
+    if (auto n = preview_scene_.node(floor_id_)) {
+        n->get().visible = !stage_ready_;
         n->get().transform.translation = glm::vec3(0.0F, -0.025F, 0.0F);
-        n->get().transform.scale = glm::vec3(4.2F, 0.05F, 4.2F);
-        n->get().material.base_color = glm::vec4(0.11F, 0.12F, 0.14F, 1.0F);
+        n->get().transform.scale = glm::vec3(128.F, 0.05F, 128.F);
+        n->get().material.base_color = glm::vec4(.25F, .25F, .25F, 1.0F);
+        n->get().material.model = MaterialModel::prototype_grid;
         n->get().material.roughness = 0.72F;
         n->get().material.metallic = 0.08F;
     }
@@ -1157,8 +1188,6 @@ void CharacterStudioShell::initialize_gui(
         orbit_azimuth_ = 0.24F;
         orbit_elevation_ = 0.06F;
         update_orbit_camera();
-    } else if (active_workspace_ == CharacterStudioWorkspace::anatomy_groom) {
-        focus_camera_face();
     } else {
         focus_camera_full_body();
     }
@@ -1445,8 +1474,7 @@ void CharacterStudioShell::install_preview(BakedPreview&& preview) {
     motion_player_ = {};
     set_bind_pose(preview_mesh().skeleton, preview_pose_);
     if (frame_loaded_character_) {
-        if (active_workspace_ == CharacterStudioWorkspace::anatomy_groom) focus_camera_face();
-        else focus_camera_full_body();
+        focus_camera_full_body();
         frame_loaded_character_ = false;
     } else if (preview_height_meters_ > 0.0F && preview_height_meters_ != package_.body.height_meters) {
         // Keep the same framing when a new stature moves the face in the viewport.
@@ -1472,6 +1500,20 @@ void CharacterStudioShell::draw_motion_matching_controls() {
         ImGui::Text("Matched %s   %.2f s", preview_clips_[motion_player_.clip_index].name.c_str(),
                     motion_player_.time);
     }
+}
+
+void CharacterStudioShell::set_grid_visible(bool enabled) {
+    show_grid_ = enabled;
+    if (auto stage = preview_scene_.node(stage_id_)) {
+        stage->get().asset_path = studio::stage_asset(show_grid_);
+        stage->get().visible = stage_ready_;
+    }
+    if (auto floor = preview_scene_.node(floor_id_)) {
+        floor->get().visible = !stage_ready_;
+        floor->get().material.model = show_grid_ ? MaterialModel::prototype_grid : MaterialModel::standard;
+    }
+    preview_scene_.mark_content_changed();
+    submitted_scene_revision_ = 0;
 }
 
 void CharacterStudioShell::update_orbit_camera() noexcept {
@@ -1502,9 +1544,9 @@ void CharacterStudioShell::focus_camera_full_body() noexcept {
     }
     const float h = std::clamp(package_.body.height_meters, 1.2F, 2.5F);
     orbit_target_ = glm::vec3(0.0F, h * 0.50F, 0.0F);
-    orbit_distance_ = std::max(2.15F, h * (package_.gnm_head.empty() ? 1.48F : 1.65F));
-    orbit_azimuth_ = 0.20F;
-    orbit_elevation_ = 0.08F;
+    orbit_distance_ = std::max(2.15F, h * 1.88F);
+    orbit_azimuth_ = 0.39F;
+    orbit_elevation_ = 0.175F;
     update_orbit_camera();
 }
 
@@ -2057,14 +2099,59 @@ void CharacterStudioShell::draw_morph_editor() {
 }
 
 void CharacterStudioShell::draw_model_timeline() {
-    const auto clip = std::ranges::find(preview_clips_, preview_clip_name_, &AnimationClip::name);
-    if (clip == preview_clips_.end() || clip->duration_seconds <= 0.F) return;
-    ImGui::TextDisabled("| %.2f / %.2f s", preview_time_, clip->duration_seconds);
-    ImGui::SetNextItemWidth(-1.F);
-    if (ImGui::SliderFloat("##Scrub", &preview_time_, 0.F, clip->duration_seconds, "%.3f s",
-                           ImGuiSliderFlags_AlwaysClamp)) {
+    const auto clip = std::ranges::find(preview_clips_, preview_clip(), &AnimationClip::name);
+    if (clip == preview_clips_.end() || !std::isfinite(clip->duration_seconds) || clip->duration_seconds <= 0.F) {
+        ImGui::TextDisabled("No animation selected");
+        return;
+    }
+    const float duration = clip->duration_seconds;
+    const float time = preview_matching_ ? motion_player_.time : preview_time_;
+    constexpr float rate = 30.F;
+    const int count = static_cast<int>(std::clamp(std::round(duration * rate), 1.F, 1000000.F));
+    const float local = time > duration ? wrap_clip_time(time, duration, clip->looping) : time;
+    const float phase = std::clamp(local / duration, 0.f, 1.f);
+    const auto origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float left = origin.x + 168.f;
+    const float length = std::max(width - 178.f, 16.f);
+    const float height = 56.f;
+    const float x = left + length * phase;
+    auto& d = *ImGui::GetWindowDrawList();
+    const auto ink = ImGui::GetColorU32(ImGuiCol_Text);
+    const auto subtle = ImGui::GetColorU32(studio::muted);
+    const auto red = ImGui::GetColorU32(ImVec4{.91f,.085f,.056f,1});
+    const float y = origin.y;
+    d.AddRectFilled(origin, {origin.x + width,y + height}, ImGui::GetColorU32(studio::canvas));
+    d.AddRectFilled({left,y + 29},{left + length,y + 52}, ImGui::GetColorU32(studio::accent));
+    d.AddRectFilled({left,y + 51},{x,y + 53}, ImGui::GetColorU32(studio::blue));
+    char label[64]{};
+    std::snprintf(label, sizeof(label), "%d / %d    30 fps", static_cast<int>(std::round(phase * count)), count);
+    d.AddText({origin.x + 8,y + 4}, ink, label);
+    d.AddText({origin.x + 8,y + 32}, subtle, preview_matching_ ? "Motion matching" : "Animation");
+    const float per_frame = length / static_cast<float>(count);
+    int step = 1;
+    while (per_frame * static_cast<float>(step) < 8.F) step *= 2;
+    for (int i = 0; i <= count; i += step) {
+        const bool major = i % (5 * step) == 0;
+        const float tick = std::floor(left + per_frame * static_cast<float>(i));
+        d.AddLine({tick,y + (major ? 16.f : 23.f)}, {tick,y + 27.f}, subtle);
+        if (major && tick < left + length - 20) {
+            std::snprintf(label, sizeof(label), "%d", i);
+            d.AddText({tick + 2,y + 1}, subtle, label);
+        }
+    }
+    d.PushClipRect({left,y+29},{left + length,y+53},true);
+    d.AddText({left+7,y+32}, ink, clip->name.c_str());
+    d.PopClipRect();
+    d.AddLine({x,y+18},{x,y+height},red,1.5f);
+    d.AddTriangleFilled({x-6,y+15},{x+6,y+15},{x,y+23},red);
+    ImGui::SetCursorScreenPos({left,y});
+    ImGui::InvisibleButton("##scrub", {length,height});
+    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    if (ImGui::IsItemActive() && !preview_matching_) {
         preview_paused_ = true;
         bind_pose_override_ = false;
+        set_preview_time(duration * std::clamp((ImGui::GetIO().MousePos.x-left) / length, 0.f, 1.f));
     }
 }
 
@@ -2150,101 +2237,89 @@ bool CharacterStudioShell::render_gui_frame(
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
 
-    const ImGuiDockNodeFlags dock_flags = ImGuiDockNodeFlags_PassthruCentralNode;
+    draw_top_toolbar(tool, actions);
     const ImGuiViewport* main_vp = ImGui::GetMainViewport();
-    const ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(0U, main_vp, dock_flags);
-    if (!dock_layout_initialized_) {
-        ImGuiDockNode* const node = ImGui::DockBuilderGetNode(dockspace_id);
-        if (node != nullptr) {
-            ImGui::DockBuilderRemoveNode(dockspace_id);
-            ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
-            ImGui::DockBuilderSetNodeSize(dockspace_id, main_vp->WorkSize);
-
-            ImGuiID center = dockspace_id;
-            ImGuiID top = 0U;
-            ImGuiID left = 0U;
-            ImGuiID right = 0U;
-            ImGuiID bottom = 0U;
-            ImGui::DockBuilderSplitNode(center, ImGuiDir_Up, 0.085F, &top, &center);
-            ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.24F, &left, &center);
-            ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.30F, &right, &center);
-            ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.22F, &bottom, &center);
-
-            if (ImGuiDockNode* top_node = ImGui::DockBuilderGetNode(top); top_node != nullptr) {
-                top_node->LocalFlags |=
-                    ImGuiDockNodeFlags_NoTabBar |
-                    ImGuiDockNodeFlags_NoWindowMenuButton |
-                    ImGuiDockNodeFlags_NoCloseButton;
-            }
-            ImGui::DockBuilderDockWindow("Studio Bar", top);
-            ImGui::DockBuilderDockWindow("Tool Controls", left);
-            ImGui::DockBuilderDockWindow("Character Viewport", center);
-            ImGui::DockBuilderDockWindow("Inspector & AI", right);
-            ImGui::DockBuilderDockWindow("Timeline & Output", bottom);
-            ImGui::DockBuilderFinish(dockspace_id);
-            dock_layout_initialized_ = true;
-        }
+    const ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(0U, main_vp, ImGuiDockNodeFlags_None);
+    if (!dock_layout_initialized_ && ImGui::DockBuilderGetNode(dockspace_id)) {
+        ImGui::DockBuilderRemoveNode(dockspace_id);
+        ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
+        ImGui::DockBuilderSetNodePos(dockspace_id, main_vp->WorkPos);
+        ImGui::DockBuilderSetNodeSize(dockspace_id, main_vp->WorkSize);
+        ImGuiID center = dockspace_id, bottom = 0, control = 0, properties = 0;
+        const float sidebar = std::clamp(main_vp->WorkSize.x * .265f, 380.f, 580.f);
+        const float timeline = ImGui::GetFrameHeight() * 2.f + ImGui::GetTextLineHeight() + 86.f;
+        ImGui::DockBuilderSplitNode(center, ImGuiDir_Down,
+            std::min(.35f, timeline / std::max(1.f, main_vp->WorkSize.y)), &bottom, &center);
+        ImGui::DockBuilderSplitNode(center, ImGuiDir_Right,
+            std::min(.48f, sidebar / std::max(1.f, main_vp->WorkSize.x)), &control, &center);
+        ImGui::DockBuilderSplitNode(control, ImGuiDir_Down, .51F, &properties, &control);
+        ImGui::DockBuilderDockWindow("Character Viewport", center);
+        ImGui::DockBuilderDockWindow("Character", control);
+        ImGui::DockBuilderDockWindow("Properties", properties);
+        ImGui::DockBuilderDockWindow("Timeline & Output", bottom);
+        ImGui::DockBuilderFinish(dockspace_id);
+        dock_layout_initialized_ = true;
     }
 
-    draw_top_toolbar(tool, actions);
-
-    ImGui::Begin("Tool Controls");
-    if (imported_) draw_model_inspector();
-    else tool.draw_left_panel(*this, actions);
+    if (ImGui::Begin("Character")) {
+        if (imported_) draw_model_inspector();
+        else tool.draw_left_panel(*this, actions);
+    }
     ImGui::End();
 
     draw_viewport_panel(tool, actions);
-
-    ImGui::Begin("Inspector & AI");
-    if (imported_) {
-        draw_morph_editor();
-    } else {
-        draw_ai_status_widget(actions);
-        ImGui::Separator();
-        if (!package_.morph_controls.empty() && active_workspace_ == CharacterStudioWorkspace::acting_dialogue &&
-            ImGui::CollapsingHeader("OpenXR facial channels")) {
-            if (ImGui::BeginChild("##HeadWeights", ImVec2(0.F, 380.F))) draw_morph_editor();
-            ImGui::EndChild();
+    if (ImGui::Begin("Properties")) {
+        if (imported_) draw_morph_editor();
+        else {
+            if (!package_.morph_controls.empty() && active_workspace_ == CharacterStudioWorkspace::acting_dialogue &&
+                studio::section("OpenXR facial channels", false)) {
+                if (ImGui::BeginChild("##HeadWeights", ImVec2(0.F, 300.F))) draw_morph_editor();
+                ImGui::EndChild();
+            }
+            tool.draw_right_panel(*this, actions);
+            if (studio::section("Local AI settings", false)) draw_ai_status_widget(actions);
         }
-        tool.draw_right_panel(*this, actions);
     }
     ImGui::End();
 
-    ImGui::Begin("Timeline & Output");
-    if (ImGui::SmallButton(preview_paused_ ? "Play" : "Pause")) {
-        preview_paused_ = !preview_paused_;
-        if (imported_) bind_pose_override_ = false;
-    }
-    ImGui::SameLine();
-    ImGui::Checkbox("Bind Pose", &bind_pose_override_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(125.0F);
-    if (ImGui::BeginCombo("##SharedClipCombo", preview_matching_ ? "Motion Matching" : preview_clip_name_.c_str())) {
-        for (const AnimationClip& clip : preview_clips_) {
-            const bool sel = (clip.name == preview_clip_name_);
-            if (ImGui::Selectable(clip.name.c_str(), sel)) {
-                set_preview_clip(clip.name);
-                if (imported_) bind_pose_override_ = false;
-            }
+    if (ImGui::Begin("Timeline & Output", nullptr, ImGuiWindowFlags_HorizontalScrollbar)) {
+        if (ImGui::Button(preview_paused_ ? "Play" : "Pause", {64,0})) {
+            preview_paused_ = !preview_paused_;
+            bind_pose_override_ = false;
         }
-        ImGui::EndCombo();
+        ImGui::SameLine();
+        if (ImGui::Button("Reset")) {
+            motion_player_ = {};
+            set_preview_time(0.F);
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(148);
+        if (ImGui::BeginCombo("##clip", preview_matching_ ? "Motion matching" : preview_clip_name_.c_str())) {
+            for (const auto& clip : preview_clips_) {
+                if (ImGui::Selectable(clip.name.c_str(), clip.name == preview_clip_name_)) {
+                    set_preview_clip(clip.name);
+                    bind_pose_override_ = false;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (!imported_) {
+            ImGui::SameLine();
+            tool.draw_bottom_panel(*this, actions);
+        }
+        draw_model_timeline();
+        ImGui::Separator();
+        const bool dirty = package_dirty_;
+        ImGui::TextDisabled("%s%s   |   %zu vertices   %zu triangles   %zu bones   |",
+            package_.identity.display_name.c_str(), dirty ? " *" : "",
+            imported_ ? imported_->vertex_count : preview_mesh().vertices.size(),
+            imported_ ? imported_->triangle_count : preview_mesh().indices.size() / 3U,
+            active_skeleton().bones.size());
+        ImGui::SameLine();
+        ImGui::TextColored(status_tone_ == EditorTone::danger ? ImVec4{.88f,.24f,.12f,1} :
+                           status_tone_ == EditorTone::warning ? ImVec4{.9f,.58f,.15f,1} : studio::muted,
+                           "%s", status_message_.c_str());
     }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Reset")) {
-        motion_player_ = {};
-        set_preview_time(0.F);
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled(
-        "| Source: %zu verts / %zu tris / %zu submeshes",
-        imported_ ? imported_->vertex_count : preview_mesh().vertices.size(),
-        imported_ ? imported_->triangle_count : preview_mesh().indices.size() / 3U,
-        imported_ ? imported_->parts.size() : preview_mesh().submeshes.size());
-    ImGui::SameLine();
-    if (!imported_) tool.draw_bottom_panel(*this, actions);
-    if (imported_ || (!package_.gnm_head.empty() && !preview_matching_)) draw_model_timeline();
-    ImGui::Separator();
-    ui_kit_.status_text(status_message_.c_str(), status_tone_);
     ImGui::End();
 
     draw_modals(tool);
@@ -2286,7 +2361,7 @@ bool CharacterStudioShell::render_gui_frame(
     FrameTimings timings{};
     if (renderer_.draw_frame(timings, camera_.view_matrix(), draw_data)) {
         displayed_surface_valid_ = preview_matches_document_ && submitted_scene_revision_ != 0 &&
-            renderer_.resident_editor_model_count() != 0;
+            preview_available_;
         if (displayed_surface_valid_) {
             displayed_camera_ = camera_;
             displayed_fov_ = renderer_.vertical_fov_degrees();
@@ -2315,59 +2390,7 @@ bool CharacterStudioShell::render_gui_frame(
 void CharacterStudioShell::draw_top_toolbar(
     ICharacterStudioTool& tool,
     CharacterToolFrameActions& actions) {
-    const ImGuiWindowFlags bar_flags =
-        ImGuiWindowFlags_HorizontalScrollbar;
-    ImGui::Begin("Studio Bar", nullptr, bar_flags);
-
-    ui_kit_.brand_lockup("Character");
-    ImGui::SameLine();
-
-    std::string active_label = imported_ ? package_.identity.display_name : package_.identity.slug;
-    if (package_dirty_) {
-        active_label += " *";
-    }
-    ImGui::SetNextItemWidth(165.0F);
-    if (ImGui::BeginCombo("##ProjectCharCombo", active_label.c_str())) {
-        std::error_code cur_ec;
-        const std::filesystem::path cur_canon =
-            std::filesystem::weakly_canonical(character_path_, cur_ec);
-        const std::filesystem::path cur_cmp =
-            cur_ec ? character_path_.lexically_normal() : cur_canon;
-        for (const DiscoveredCharacterEntry& entry : project_characters_) {
-            std::error_code e_ec;
-            const std::filesystem::path e_canon =
-                std::filesystem::weakly_canonical(entry.path, e_ec);
-            const std::filesystem::path e_cmp =
-                e_ec ? entry.path.lexically_normal() : e_canon;
-            const bool is_cur = (e_cmp == cur_cmp);
-            if (ImGui::Selectable(entry.label.c_str(), is_cur) && !is_cur) {
-                // Loading refreshes the list. Do not keep a reference or iterate past this point.
-                const auto selected = entry.path;
-                request_open(selected, tool);
-                break;
-            }
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    if (ui_kit_.icon_button(
-            "RefreshChars", EditorIcon::refresh, "Refresh Characters",
-            EditorButtonStyle::quiet)) {
-        refresh_project_characters();
-        set_status(
-            "Found " + std::to_string(project_characters_.size()) + " character(s).",
-            EditorTone::info);
-    }
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "BarImport", EditorIcon::import_asset, "Import",
-            EditorButtonStyle::secondary)) {
-        choose_document(tool);
-    }
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "BarNewChar", EditorIcon::add, "New",
-            EditorButtonStyle::secondary)) {
+    const auto new_character = [&] {
         if (package_dirty_) {
             pending_unsaved_action_ = PendingUnsavedAction::create_new;
             pending_switch_path_.clear();
@@ -2377,85 +2400,144 @@ void CharacterStudioShell::draw_top_toolbar(
             copy_cstr(new_char_slug_buf_.data(), new_char_slug_buf_.size(), "new_character");
             open_new_char_modal_ = true;
         }
-    }
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "BarSave", EditorIcon::save, imported_ ? (package_dirty_ ? "Save Pose *" : "Save Pose") :
-                (package_dirty_ ? "Save *" : "Save"),
-            imported_ ? EditorButtonStyle::primary : EditorButtonStyle::secondary,
-            !imported_ || !imported_->controls.empty())) {
-        actions.save_package = true;
-    }
-    if (!imported_) {
-        ImGui::SameLine();
-        if (ui_kit_.action_button("LinkHead", EditorIcon::model,
-                package_.gnm_head.empty() ? "Link GNM Head" : "Replace GNM Head",
-                EditorButtonStyle::secondary)) choose_document(tool, true);
-        if (!package_.gnm_head.empty()) {
-            ImGui::SameLine();
-            if (ui_kit_.icon_button("UnlinkHead", EditorIcon::revert, "Return to generated head",
-                                     EditorButtonStyle::quiet)) {
+    };
+    const auto refresh = [&] {
+        refresh_project_characters();
+        set_status("Found " + std::to_string(project_characters_.size()) + " character(s).", EditorTone::info);
+    };
+    constexpr const char* workspaces[]{"Anatomy & Groom", "Wardrobe & Paint", "Acting & Dialogue", "Cook & Verify"};
+    constexpr const char* keys[]{"1","2","3","4"};
+    const bool can_save = !imported_ || !imported_->controls.empty();
+    const auto* save_label = imported_ ? "Save pose" : "Save";
+    if (ImGui::BeginMainMenuBar()) {
+        ImGui::TextDisabled("nane");
+        if (ImGui::BeginMenu("File")) {
+            if (ImGui::MenuItem("New character...", "Ctrl+N")) new_character();
+            if (ImGui::MenuItem("Open or import...", "Ctrl+O")) choose_document(tool);
+            if (ImGui::MenuItem(save_label, "Ctrl+S", false, can_save)) actions.save_package = true;
+            if (ImGui::MenuItem("Refresh characters")) refresh();
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Character", !imported_)) {
+            if (ImGui::MenuItem(package_.gnm_head.empty() ? "Link GNM Head..." : "Replace GNM Head..."))
+                choose_document(tool, true);
+            if (ImGui::MenuItem("Return to generated head", nullptr, false, !package_.gnm_head.empty())) {
                 package_.gnm_head.clear();
                 package_.morph_controls.clear();
                 set_preview_clip("idle");
                 mark_package_dirty();
                 request_preview_rebuild();
             }
+            if (ImGui::MenuItem("Rebuild mesh and textures")) actions.rebuild_preview = true;
+            if (ImGui::MenuItem("Cook & Verify")) actions.cook_to_project = true;
+            ImGui::EndMenu();
         }
-        ImGui::SameLine();
-        if (ui_kit_.action_button(
-                "BarCook", EditorIcon::import_asset, "Cook & Verify",
-                EditorButtonStyle::primary)) {
-            actions.cook_to_project = true;
+        if (ImGui::BeginMenu("Workspace", !imported_)) {
+            for (int i = 0; i < 4; ++i)
+                if (ImGui::MenuItem(workspaces[i], keys[i], static_cast<int>(active_workspace_) == i))
+                    set_workspace(static_cast<CharacterStudioWorkspace>(i), &tool);
+            ImGui::EndMenu();
         }
-
-        if (ImGui::GetWindowWidth() >= 1890.0F) ImGui::SameLine(0, 16);
-
-        const bool is_gen = (active_workspace_ == CharacterStudioWorkspace::anatomy_groom);
-        const bool is_outfit = (active_workspace_ == CharacterStudioWorkspace::wardrobe_paint);
-        const bool is_act = (active_workspace_ == CharacterStudioWorkspace::acting_dialogue);
-        const bool is_cook = (active_workspace_ == CharacterStudioWorkspace::cook_export);
-
-        if (ui_kit_.action_button(
-                "TabGen", EditorIcon::cube, "1. Anatomy & Groom",
-                EditorButtonStyle::quiet, true, is_gen)) {
-            set_workspace(CharacterStudioWorkspace::anatomy_groom, &tool);
+        if (ImGui::BeginMenu("Animation")) {
+            if (ImGui::MenuItem(preview_paused_ ? "Play" : "Pause", "Space")) {
+                preview_paused_ = !preview_paused_;
+                bind_pose_override_ = false;
+            }
+            if (ImGui::MenuItem("Reset time")) { motion_player_ = {}; set_preview_time(0); }
+            ImGui::MenuItem("Bind pose", nullptr, &bind_pose_override_);
+            ImGui::MenuItem("Skeleton", nullptr, &show_skeleton_overlay_);
+            ImGui::EndMenu();
         }
-        ImGui::SameLine();
-        if (ui_kit_.action_button(
-                "TabOutfit", EditorIcon::material, "2. Wardrobe & Paint",
-                EditorButtonStyle::quiet, true, is_outfit)) {
-            set_workspace(CharacterStudioWorkspace::wardrobe_paint, &tool);
+        if (ImGui::BeginMenu("View")) {
+            if (ImGui::MenuItem("Frame body", "F")) focus_camera_full_body();
+            if (ImGui::MenuItem("Frame face", "G")) focus_camera_face();
+            ImGui::Separator();
+            if (ImGui::MenuItem("Studio grid", nullptr, show_grid_)) set_grid_visible(!show_grid_);
+            ImGui::MenuItem("Frame statistics", nullptr, &show_statistics_);
+            if (ImGui::MenuItem("Reset layout")) dock_layout_initialized_ = false;
+            ImGui::EndMenu();
         }
-        ImGui::SameLine();
-        if (ui_kit_.action_button(
-                "TabAct", EditorIcon::play, "3. Acting & Dialogue",
-                EditorButtonStyle::quiet, true, is_act)) {
-            set_workspace(CharacterStudioWorkspace::acting_dialogue, &tool);
+        if (ImGui::BeginMenu("Help")) {
+            ImGui::TextUnformatted("Right drag    Orbit");
+            ImGui::TextUnformatted("Middle drag   Pan");
+            ImGui::TextUnformatted("Wheel         Zoom");
+            ImGui::TextUnformatted("Ctrl + click a number to enter a value");
+            ImGui::EndMenu();
         }
-        ImGui::SameLine();
-        if (ui_kit_.action_button(
-                "TabCook", EditorIcon::import_asset, "4. Cook & Verify",
-                EditorButtonStyle::quiet, true, is_cook)) {
-            set_workspace(CharacterStudioWorkspace::cook_export, &tool);
-        }
+        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 165.f);
+        ImGui::TextDisabled("nane Character Studio");
+        ImGui::EndMainMenuBar();
     }
 
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "FocusFull", EditorIcon::camera, "Body",
-            EditorButtonStyle::quiet)) {
-        focus_camera_full_body();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {8,4});
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, studio::bar);
+    const bool open = ImGui::BeginViewportSideBar("##studio-bar", ImGui::GetMainViewport(), ImGuiDir_Up,
+        ImGui::GetFrameHeight() + 12.f, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    if (open) {
+        const auto command = [&](const char* id, EditorIcon icon, const char* label, bool enabled = true) {
+            const bool click = ui_kit_.icon_button(id, icon, label, EditorButtonStyle::quiet, enabled);
+            ImGui::SameLine(0,2);
+            return click;
+        };
+        if (command("new", EditorIcon::add, "New character (Ctrl+N)")) new_character();
+        if (command("open", EditorIcon::folder, "Open or import (Ctrl+O)")) choose_document(tool);
+        if (command("save", EditorIcon::save, save_label, can_save)) actions.save_package = true;
+        ImGui::SetNextItemWidth(185);
+        const auto& active_label = imported_ ? package_.identity.display_name : package_.identity.slug;
+        if (ImGui::BeginCombo("##ProjectCharCombo", active_label.c_str())) {
+            std::error_code cur_ec;
+            const std::filesystem::path cur_canon =
+                std::filesystem::weakly_canonical(character_path_, cur_ec);
+            const std::filesystem::path cur_cmp =
+                cur_ec ? character_path_.lexically_normal() : cur_canon;
+            for (const DiscoveredCharacterEntry& entry : project_characters_) {
+                std::error_code e_ec;
+                const std::filesystem::path e_canon =
+                    std::filesystem::weakly_canonical(entry.path, e_ec);
+                const std::filesystem::path e_cmp =
+                    e_ec ? entry.path.lexically_normal() : e_canon;
+                const bool is_cur = (e_cmp == cur_cmp);
+                if (ImGui::Selectable(entry.label.c_str(), is_cur) && !is_cur) {
+                    // Loading refreshes the list. Do not keep a reference or iterate past this point.
+                    const auto selected = entry.path;
+                    request_open(selected, tool);
+                    break;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine(0,2);
+        if (command("refresh", EditorIcon::refresh, "Refresh characters")) refresh();
+        if (!imported_) {
+            int index = static_cast<int>(active_workspace_);
+            ImGui::SetNextItemWidth(175);
+            if (ImGui::Combo("##workspace", &index, workspaces, 4)) {
+                set_workspace(static_cast<CharacterStudioWorkspace>(index), &tool);
+            }
+            ImGui::SameLine(0,10);
+        }
+        if (command("body", EditorIcon::model, "Frame body (F)")) focus_camera_full_body();
+        if (command("face", EditorIcon::camera, "Frame face (G)")) focus_camera_face();
+        if (ImGui::GetWindowWidth() >= 930.f) {
+            ImGui::Checkbox("Skeleton", &show_skeleton_overlay_);
+            ImGui::SameLine(0,12);
+            ImGui::Checkbox("Bind pose", &bind_pose_override_);
+            ImGui::SameLine(0,12);
+        }
+        if (ImGui::GetWindowWidth() >= 960.f) {
+            bool grid = show_grid_;
+            if (ImGui::Checkbox("Grid", &grid)) set_grid_visible(grid);
+        }
+        if (!imported_ && ImGui::GetWindowWidth() >= 900.f) {
+            ImGui::SameLine(ImGui::GetWindowWidth() - 149.f);
+            ImGui::PushStyleColor(ImGuiCol_Button, studio::accent);
+            if (ImGui::Button("Cook & Verify", {140,0})) actions.cook_to_project = true;
+            ImGui::PopStyleColor();
+        }
     }
-    ImGui::SameLine();
-    if (ui_kit_.action_button(
-            "FocusFace", EditorIcon::camera, "Face",
-            EditorButtonStyle::quiet)) {
-        focus_camera_face();
-    }
-    ImGui::SameLine();
-    ImGui::Checkbox("Skeleton", &show_skeleton_overlay_);
-
     ImGui::End();
 }
 
@@ -2576,8 +2658,13 @@ void CharacterStudioShell::draw_viewport_panel(
     ICharacterStudioTool& tool,
     CharacterToolFrameActions& actions) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0F, 0.0F));
-    ImGui::Begin("Character Viewport");
+    const bool visible = ImGui::Begin("Character Viewport", nullptr,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
+    if (!visible || ImGui::GetContentRegionAvail().y < 64 || ImGui::GetContentRegionAvail().x < 64) {
+        ImGui::End();
+        return;
+    }
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const std::uint32_t vp_w = std::max(static_cast<std::uint32_t>(avail.x), 64U);
@@ -2599,7 +2686,27 @@ void CharacterStudioShell::draw_viewport_panel(
 
     const ImVec2 img_min = ImGui::GetItemRectMin();
     const ImVec2 img_max = ImGui::GetItemRectMax();
-    const bool hovered = ImGui::IsItemHovered();
+    const bool over_image = ImGui::IsItemHovered();
+    const ImVec2 controls{img_min.x + 8.f, img_min.y + 7.f};
+    ImGui::SetCursorScreenPos(controls);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{.028f,.028f,.028f,.78f});
+    if (ImGui::SmallButton("Perspective")) focus_camera_full_body();
+    const auto view = [&](const char* label, float yaw, float pitch) {
+        ImGui::SameLine(0,1);
+        if (ImGui::SmallButton(label)) {
+            orbit_azimuth_ = yaw;
+            orbit_elevation_ = pitch;
+            update_orbit_camera();
+        }
+    };
+    view("Front", 0, 0);
+    view("Side", 1.5707963f, 0);
+    view("High", 0, 1.35f);
+    ImGui::SameLine(0,1);
+    if (ImGui::SmallButton("Face")) focus_camera_face();
+    const auto end_controls = ImGui::GetItemRectMax();
+    ImGui::PopStyleColor();
+    const bool hovered = over_image && !ImGui::IsMouseHoveringRect(controls, end_controls);
     const ImGuiIO& io = ImGui::GetIO();
     // Brush coordinates refer to the authored surface. Keep distance LOD for browsing.
     const bool use_distance_lod = !(preview_brush_visible_ && (hovered || left_mouse_dragging_tool_));
@@ -2692,16 +2799,20 @@ void CharacterStudioShell::draw_viewport_panel(
                 continue;
             }
             const bool is_face = bi >= character_body_bone_count;
-            const ImU32 col = is_face ? IM_COL32(255, 130, 210, 230) : IM_COL32(90, 230, 175, 220);
-            dl->AddCircleFilled(*sp, is_face ? 3.2F : 4.2F, col);
+            const auto center = std::abs(joint.x) < .035f;
+            const ImU32 col = is_face || center ? IM_COL32(252,156,44,245) :
+                                joint.x > 0 ? IM_COL32(242,77,46,245) : IM_COL32(48,157,240,245);
             const std::int32_t parent = bones[bi].parent_index;
             if (parent >= 0 && static_cast<std::uint32_t>(parent) < preview_pose_.bone_count) {
                 const glm::vec3 p_joint(preview_pose_.model_space[static_cast<std::size_t>(parent)][3]);
                 if (const auto sp_parent = project_world_to_screen(
                         p_joint, camera_, renderer_.vertical_fov_degrees(), img_min, img_max)) {
-                    dl->AddLine(*sp_parent, *sp, col, 1.4F);
+                    dl->AddLine(*sp_parent, *sp, IM_COL32(3,3,3,235), 3.2F);
+                    dl->AddLine(*sp_parent, *sp, col, 1.3F);
                 }
             }
+            dl->AddCircleFilled(*sp, is_face ? 3.F : 4.6F, IM_COL32(3,3,3,235));
+            dl->AddCircleFilled(*sp, is_face ? 1.8F : 3.F, col);
         }
     }
 
@@ -2739,16 +2850,25 @@ void CharacterStudioShell::draw_viewport_panel(
             vp_ctx.hit ? " | Hit: " : "",
             vp_ctx.hit ? to_token(vp_ctx.hit->visible.target).data() : "");
     }
-    const EditorTone hud_tone = vp_fps >= 60.0
-        ? EditorTone::success
-        : (vp_fps > 0.0 ? EditorTone::warning : EditorTone::neutral);
-    ui_kit_.viewport_badge(ImVec2(img_min.x + 12.0F, img_min.y + 12.0F), hud_buf, hud_tone);
-
+    const ImVec2 origin{img_min.x + 38, img_max.y - 39};
+    const auto axis = [&](glm::vec3 unit, const char* label, ImVec4 color) {
+        const float u = glm::dot(camera_.right(), unit), v = -glm::dot(camera_.up(), unit);
+        const auto ink = ImGui::GetColorU32(color);
+        dl->AddLine(origin, {origin.x+u*21,origin.y+v*21}, ink, 1.5F);
+        if (u*u+v*v > .04f) dl->AddText({origin.x+u*29-4,origin.y+v*29-8},ink,label);
+    };
+    axis({1,0,0}, "X", {.95f,.22f,.15f,1});
+    axis({0,1,0}, "Y", {.46f,.78f,.15f,1});
+    axis({0,0,1}, "Z", {.18f,.48f,.95f,1});
+    if (show_grid_) dl->AddText({img_max.x - 120,img_max.y - 26},ImGui::GetColorU32(ImGuiCol_Text),
+                                stage_ready_ ? "Grid   10 cm / 1 m" : "Grid   25 cm / 1 m");
+    if (show_statistics_)
+        dl->AddText({img_min.x + 10, img_min.y + 40}, ImGui::GetColorU32(ImGuiCol_Text), hud_buf);
     ImGui::End();
 }
 
 void CharacterStudioShell::draw_ai_status_widget(CharacterToolFrameActions& /*actions*/) {
-    ui_kit_.section_header(EditorIcon::environment, "Local AI (Ollama / Offline)");
+
     if (ollama_status_.reachable) {
         ui_kit_.badge(
             ("Ollama Online: " + ollama_.model).c_str(),
@@ -2931,6 +3051,8 @@ void CharacterStudioShell::process_mcp_commands(
                 {"lod_instances", vis.lod_instances},
                 {"global_aa", to_token(renderer_.anti_aliasing().method)},
                 {"resident_models", renderer_.resident_editor_model_count()},
+                {"character_ready", preview_available_ && submitted_scene_revision_ != 0},
+                {"grid_visible", show_grid_},
             };
             send_ok(summary);
         } else if (call_name == "set_morph") {

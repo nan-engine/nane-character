@@ -449,6 +449,13 @@ private:
     std::filesystem::path character_path_{};
     std::vector<DiscoveredCharacterEntry> project_characters_{};
     ScopedTempPreviewDir preview_temp_dir_{};
+    ScopedTempPreviewDir stage_dir_{};
+    SceneNodeId floor_id_{}, stage_id_{};
+    bool show_grid_ = true;
+    bool stage_ready_ = false;
+    bool show_statistics_ = false;
+    bool preview_available_ = false;
+    void set_grid_visible(bool enabled);
     std::string window_title_base_{"nane Character Studio"};
     CharacterStudioWorkspace active_workspace_ = CharacterStudioWorkspace::anatomy_groom;
     bool bind_pose_override_ = false;

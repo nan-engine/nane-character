@@ -4,6 +4,7 @@
 #include "character_ai_bridge.hpp"
 #include "character_package.hpp"
 #include "studio_brush_controls.hpp"
+#include "studio_widgets.hpp"
 
 #include <glm/geometric.hpp>
 #include <imgui.h>
@@ -459,280 +460,293 @@ void CharacterStudioApplication::draw_anatomy_left(
     CharacterStudioShell& shell,
     CharacterToolFrameActions& actions) {
     CharacterPackage& pkg = shell.package();
-    const EditorUiKit& kit = shell.ui_kit();
+    const auto edit = [&](const char* label, float* v, float lo = 0.f, float hi = 1.f) {
+        const auto change = studio::parameter(label, v, lo, hi);
+        actions.mark_dirty |= change.changed;
+        actions.rebuild_preview |= change.finished;
+    };
+    if (!ImGui::BeginTabBar("##character")) return;
+    if (ImGui::BeginTabItem("Body")) {
+        if (studio::section("Base model")) {
+            static constexpr std::array<CharacterGender, 2U> genders{
+                CharacterGender::female, CharacterGender::male};
+            studio::property("Gender");
+            if (ImGui::BeginCombo("##Gender", to_token(pkg.body.gender).data())) {
+                for (const CharacterGender g : genders) {
+                    const bool sel = (g == pkg.body.gender);
+                    if (ImGui::Selectable(to_token(g).data(), sel)) {
+                        if (pkg.body.gender != g) {
+                            pkg.body.gender = g;
+                            if (g == CharacterGender::female) {
+                                pkg.wardrobe.has_beard = false;
+                            }
+                            actions.mark_dirty = true;
+                            actions.rebuild_preview = true;
+                        }
+                    }
+                }
+                ImGui::EndCombo();
+            }
 
-    kit.section_header(EditorIcon::cube, "Identity & Archetype");
-    if (ImGui::InputText("Name", name_buf_.data(), name_buf_.size())) {
-        pkg.identity.display_name = name_buf_.data();
-        actions.mark_dirty = true;
-    }
-    if (ImGui::InputText("Slug", slug_buf_.data(), slug_buf_.size())) {
-        pkg.identity.slug = sanitize_character_slug(slug_buf_.data());
-        actions.mark_dirty = true;
-    }
-    const std::string expected_fname = pkg.identity.slug + ".nanechar.json";
-    if (!pkg.identity.slug.empty() &&
-        shell.character_path().filename().string() != expected_fname) {
-        const std::string save_as_label = "Save As " + expected_fname;
-        if (ImGui::SmallButton(save_as_label.c_str())) {
-            std::string err;
-            static_cast<void>(shell.save_character_as_slug(pkg.identity.slug, err));
-        }
-    }
+            int model = static_cast<int>(pkg.body.base_model);
+            int tier = static_cast<int>(pkg.body.detail_tier);
+            studio::property("Base model");
+            if (ImGui::Combo("##Base model", &model, character_base_labels.data(), static_cast<int>(character_base_labels.size()))) {
+                pkg.body.base_model = static_cast<CharacterBaseModel>(model);
+                actions.mark_dirty = true;
+                actions.rebuild_preview = true;
+            }
+            studio::property("Detail tier");
+            if (ImGui::Combo("##Detail tier", &tier, character_tier_labels.data(), static_cast<int>(character_tier_labels.size()))) {
+                pkg.body.detail_tier = static_cast<CharacterDetailTier>(tier);
+                actions.mark_dirty = true;
+                actions.rebuild_preview = true;
+            }
 
-    if (ImGui::InputScalar("Seed", ImGuiDataType_U64, &pkg.identity.seed)) {
-        actions.mark_dirty = true;
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        actions.rebuild_preview = true;
-    }
-    if (ImGui::Button("Randomize Appearance")) {
-        randomize_character_appearance(pkg, next_character_seed(pkg.identity.seed));
-        actions.mark_dirty = true;
-        actions.rebuild_preview = true;
-    }
-
-    static constexpr std::array<CharacterRole, 5U> roles{
-        CharacterRole::npc, CharacterRole::player, CharacterRole::companion,
-        CharacterRole::vendor, CharacterRole::boss};
-    if (ImGui::BeginCombo("Role", to_token(pkg.identity.role).data())) {
-        for (const CharacterRole r : roles) {
-            const bool sel = (r == pkg.identity.role);
-            if (ImGui::Selectable(to_token(r).data(), sel)) {
-                pkg.identity.role = r;
+            static constexpr std::array<CharacterArchetype, 6U> archetypes{
+                CharacterArchetype::human_balanced, CharacterArchetype::human_athletic,
+                CharacterArchetype::human_heavy, CharacterArchetype::human_slender,
+                CharacterArchetype::stylized_hero, CharacterArchetype::veteran_wanderer};
+            studio::property("Archetype");
+            if (ImGui::BeginCombo("##Archetype", to_token(pkg.body.archetype).data())) {
+                for (const CharacterArchetype a : archetypes) {
+                    const bool sel = (a == pkg.body.archetype);
+                    if (ImGui::Selectable(to_token(a).data(), sel)) {
+                        pkg.body.archetype = a;
+                        actions.mark_dirty = true;
+                        actions.rebuild_preview = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            studio::property("Seed");
+            ImGui::SetNextItemWidth(std::max(64.f, ImGui::GetContentRegionAvail().x - 125.f));
+            if (ImGui::InputScalar("##Seed", ImGuiDataType_U64, &pkg.identity.seed)) {
                 actions.mark_dirty = true;
             }
-        }
-        ImGui::EndCombo();
-    }
-
-    static constexpr std::array<CharacterGender, 2U> genders{
-        CharacterGender::female, CharacterGender::male};
-    if (ImGui::BeginCombo("Gender", to_token(pkg.body.gender).data())) {
-        for (const CharacterGender g : genders) {
-            const bool sel = (g == pkg.body.gender);
-            if (ImGui::Selectable(to_token(g).data(), sel)) {
-                if (pkg.body.gender != g) {
-                    pkg.body.gender = g;
-                    if (g == CharacterGender::female) {
-                        pkg.wardrobe.has_beard = false;
-                    }
-                    actions.mark_dirty = true;
-                    actions.rebuild_preview = true;
-                }
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                actions.rebuild_preview = true;
             }
-        }
-        ImGui::EndCombo();
-    }
-
-    int model = static_cast<int>(pkg.body.base_model);
-    int tier = static_cast<int>(pkg.body.detail_tier);
-    if (ImGui::Combo("Base model", &model, character_base_labels.data(), static_cast<int>(character_base_labels.size()))) {
-        pkg.body.base_model = static_cast<CharacterBaseModel>(model);
-        actions.mark_dirty = true;
-        actions.rebuild_preview = true;
-    }
-    if (ImGui::Combo("Detail tier", &tier, character_tier_labels.data(), static_cast<int>(character_tier_labels.size()))) {
-        pkg.body.detail_tier = static_cast<CharacterDetailTier>(tier);
-        actions.mark_dirty = true;
-        actions.rebuild_preview = true;
-    }
-
-    static constexpr std::array<CharacterArchetype, 6U> archetypes{
-        CharacterArchetype::human_balanced, CharacterArchetype::human_athletic,
-        CharacterArchetype::human_heavy, CharacterArchetype::human_slender,
-        CharacterArchetype::stylized_hero, CharacterArchetype::veteran_wanderer};
-    if (ImGui::BeginCombo("Archetype", to_token(pkg.body.archetype).data())) {
-        for (const CharacterArchetype a : archetypes) {
-            const bool sel = (a == pkg.body.archetype);
-            if (ImGui::Selectable(to_token(a).data(), sel)) {
-                pkg.body.archetype = a;
+            ImGui::SameLine();
+            if (ImGui::Button("Randomize", {-1,0})) {
+                randomize_character_appearance(pkg, next_character_seed(pkg.identity.seed));
                 actions.mark_dirty = true;
                 actions.rebuild_preview = true;
             }
         }
-        ImGui::EndCombo();
+        if (studio::section("Body proportions")) {
+            edit("Height (m)", &pkg.body.height_meters, 1.45F, 2.25F);
+            edit("Shoulders", &pkg.body.shoulder_width, 0.1F, 1.0F);
+            edit("Chest Depth", &pkg.body.chest_depth, 0.1F, 1.0F);
+            edit("Waist", &pkg.body.waist_width, 0.1F, 1.0F);
+            edit("Hips", &pkg.body.hip_width, 0.1F, 1.0F);
+            edit("Musculature", &pkg.body.musculature, 0.0F, 1.0F);
+            edit("Body Fat", &pkg.body.body_fat, 0.0F, 1.0F);
+            edit("Arm Length", &pkg.body.arm_length, 0.1F, 1.0F);
+            edit("Leg Length", &pkg.body.leg_length, 0.1F, 1.0F);
+        }
+        ImGui::EndTabItem();
     }
-
-    ImGui::Separator();
-    kit.section_header(EditorIcon::renderer, "Body Proportions");
-    auto body_slider = [&](const char* label, float* v, float mn, float mx) {
-        if (ImGui::SliderFloat(label, v, mn, mx, "%.2f")) {
+    if (ImGui::BeginTabItem("Identity")) {
+        studio::property("Name");
+        if (ImGui::InputText("##Name", name_buf_.data(), name_buf_.size())) {
+            pkg.identity.display_name = name_buf_.data();
             actions.mark_dirty = true;
         }
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            actions.rebuild_preview = true;
+        studio::property("Slug");
+        if (ImGui::InputText("##Slug", slug_buf_.data(), slug_buf_.size())) {
+            pkg.identity.slug = sanitize_character_slug(slug_buf_.data());
+            actions.mark_dirty = true;
         }
-    };
-    body_slider("Height (m)", &pkg.body.height_meters, 1.45F, 2.25F);
-    body_slider("Shoulders", &pkg.body.shoulder_width, 0.1F, 1.0F);
-    body_slider("Chest Depth", &pkg.body.chest_depth, 0.1F, 1.0F);
-    body_slider("Waist", &pkg.body.waist_width, 0.1F, 1.0F);
-    body_slider("Hips", &pkg.body.hip_width, 0.1F, 1.0F);
-    body_slider("Musculature", &pkg.body.musculature, 0.0F, 1.0F);
-    body_slider("Body Fat", &pkg.body.body_fat, 0.0F, 1.0F);
-    body_slider("Arm Length", &pkg.body.arm_length, 0.1F, 1.0F);
-    body_slider("Leg Length", &pkg.body.leg_length, 0.1F, 1.0F);
-
-    ImGui::Separator();
-    kit.section_header(EditorIcon::cube, "3D Sculpt Brush");
-    ImGui::Checkbox("Enable Sculpt Brush (LMB)", &sculpt_enabled_);
-    static constexpr std::array<SculptBrushKind, 5U> brushes{
-        SculptBrushKind::inflate, SculptBrushKind::deflate,
-        SculptBrushKind::smooth, SculptBrushKind::grab,
-        SculptBrushKind::flatten};
-    if (ImGui::BeginCombo("Brush", to_token(sculpt_brush_).data())) {
-        for (const SculptBrushKind b : brushes) {
-            if (ImGui::Selectable(to_token(b).data(), b == sculpt_brush_)) {
-                sculpt_brush_ = b;
+        const std::string expected_fname = pkg.identity.slug + ".nanechar.json";
+        if (!pkg.identity.slug.empty() &&
+            shell.character_path().filename().string() != expected_fname) {
+            const std::string save_as_label = "Save As " + expected_fname;
+            if (ImGui::SmallButton(save_as_label.c_str())) {
+                std::string err;
+                static_cast<void>(shell.save_character_as_slug(pkg.identity.slug, err));
             }
         }
-        ImGui::EndCombo();
+        static constexpr std::array<CharacterRole, 5U> roles{
+            CharacterRole::npc, CharacterRole::player, CharacterRole::companion,
+            CharacterRole::vendor, CharacterRole::boss};
+        studio::property("Role");
+        if (ImGui::BeginCombo("##Role", to_token(pkg.identity.role).data())) {
+            for (const CharacterRole r : roles) {
+                const bool sel = (r == pkg.identity.role);
+                if (ImGui::Selectable(to_token(r).data(), sel)) {
+                    pkg.identity.role = r;
+                    actions.mark_dirty = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndTabItem();
     }
-    ImGui::SliderFloat("Brush Radius", &sculpt_radius_, 0.02F, 0.30F, "%.3f");
-    ImGui::SliderFloat("Brush Strength", &sculpt_strength_, 0.1F, 1.5F, "%.2f");
-    ImGui::Checkbox("Mirror X", &sculpt_mirror_x_);
-    ImGui::TextDisabled("Hold Shift = Smooth, Ctrl = Deflate");
-    ImGui::TextDisabled("Sculpt samples: %zu / %u", pkg.sculpt_strokes.size(), maximum_character_sculpt_samples);
-
-    if (draw_studio_brush_controls(sculpt_history_, pkg.sculpt_strokes, "Clear Sculpt")) {
-        has_last_stroke_pos_ = false;
-        actions.mark_dirty = true;
-        actions.rebuild_preview = true;
-    }
+    ImGui::EndTabBar();
 }
 
 void CharacterStudioApplication::draw_anatomy_right(
     CharacterStudioShell& shell,
     CharacterToolFrameActions& actions) {
     CharacterPackage& pkg = shell.package();
-    const EditorUiKit& kit = shell.ui_kit();
 
-    kit.section_header(EditorIcon::add, "AI Character & Anatomy Generator");
-    ImGui::InputTextMultiline(
-        "##CharPrompt", body_prompt_buf_.data(), body_prompt_buf_.size(),
-        ImVec2(-1.0F, 64.0F));
-    const bool can_ai = !shell.ai_busy();
-    if (kit.action_button(
-            "GenBodyAi", EditorIcon::play,
-            shell.ai_busy() ? "Generating..." : "Generate Anatomy & Face (AI)",
-            EditorButtonStyle::primary, can_ai)) {
-        const std::string prompt_str = body_prompt_buf_.data();
-        const std::uint64_t seed = pkg.identity.seed;
-        shell.enqueue_ai_generation("Body & Face",
-            [prompt_str, seed](const OllamaBridgeConfig& cfg,
-                               CharacterPackage& target,
-                               CharacterAiGenerationResult& res) {
-                return ai_generate_body_spec(prompt_str, seed, cfg, target, res);
-            });
+    const auto edit = [&](const char* label, float* v, float lo = 0.f, float hi = 1.f) {
+        const auto change = studio::parameter(label, v, lo, hi);
+        actions.mark_dirty |= change.changed;
+        actions.rebuild_preview |= change.finished;
+    };
+    if (!ImGui::BeginTabBar("##properties")) return;
+    if (ImGui::BeginTabItem("Face")) {
+        edit("Head Scale", &pkg.body.face.head_scale, 0.75F, 1.30F);
+        edit("Jaw Width", &pkg.body.face.jaw_width);
+        edit("Chin Length", &pkg.body.face.chin_length);
+        edit("Cheekbones", &pkg.body.face.cheekbone_prominence);
+        edit("Brow Ridge", &pkg.body.face.brow_ridge);
+        edit("Nose Length", &pkg.body.face.nose_length);
+        edit("Nose Width", &pkg.body.face.nose_width);
+        edit("Eye Size", &pkg.body.face.eye_size);
+        edit("Eye Spacing", &pkg.body.face.eye_spacing);
+        edit("Mouth Width", &pkg.body.face.mouth_width);
+        edit("Lip Fullness", &pkg.body.face.lip_fullness);
+        ImGui::EndTabItem();
     }
-    ImGui::Checkbox("Include AI Outfit", &full_ai_include_outfit_);
-    if (kit.action_button(
-            "GenFullAi", EditorIcon::add,
-            shell.ai_busy() ? "Generating..." : "Generate Full Character (AI)",
-            EditorButtonStyle::secondary, can_ai)) {
-        const std::string prompt_str = body_prompt_buf_.data();
-        const bool include_outfit = full_ai_include_outfit_;
-        const std::uint64_t seed = pkg.identity.seed;
-        shell.enqueue_ai_generation("Full Character",
-            [prompt_str, include_outfit, seed](
-                const OllamaBridgeConfig& cfg,
-                CharacterPackage& target,
-                CharacterAiGenerationResult& res) {
-                return run_full_character_ai_pipeline(
-                    prompt_str, include_outfit, seed, cfg, target, res);
-            });
-    }
-
-    ImGui::Separator();
-    kit.section_header(EditorIcon::model, "Facial Structure & Complexion");
-    auto face_slider = [&](const char* label, float* v, float mn = 0.0F, float mx = 1.0F) {
-        if (ImGui::SliderFloat(label, v, mn, mx, "%.2f")) {
+    if (ImGui::BeginTabItem("Skin & eyes")) {
+        studio::property("Eye Color");
+        if (ImGui::ColorEdit3("##Eye Color", &pkg.body.face.eye_color.x)) {
             actions.mark_dirty = true;
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             actions.rebuild_preview = true;
         }
-    };
-    face_slider("Head Scale", &pkg.body.face.head_scale, 0.75F, 1.30F);
-    face_slider("Jaw Width", &pkg.body.face.jaw_width);
-    face_slider("Chin Length", &pkg.body.face.chin_length);
-    face_slider("Cheekbones", &pkg.body.face.cheekbone_prominence);
-    face_slider("Brow Ridge", &pkg.body.face.brow_ridge);
-    face_slider("Nose Length", &pkg.body.face.nose_length);
-    face_slider("Nose Width", &pkg.body.face.nose_width);
-    face_slider("Eye Size", &pkg.body.face.eye_size);
-    face_slider("Eye Spacing", &pkg.body.face.eye_spacing);
-    face_slider("Mouth Width", &pkg.body.face.mouth_width);
-    face_slider("Lip Fullness", &pkg.body.face.lip_fullness);
-    if (ImGui::ColorEdit3("Eye Color", &pkg.body.face.eye_color.x)) {
-        actions.mark_dirty = true;
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        actions.rebuild_preview = true;
-    }
 
-    ImGui::Separator();
-    if (ImGui::ColorEdit3("Skin Tone", &pkg.body.skin_color.x)) {
-        actions.mark_dirty = true;
+        ImGui::Separator();
+        studio::property("Skin Tone");
+        if (ImGui::ColorEdit3("##Skin Tone", &pkg.body.skin_color.x)) {
+            actions.mark_dirty = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            actions.rebuild_preview = true;
+        }
+        edit("Skin Roughness", &pkg.body.skin_roughness, 0.15F, 0.95F);
+        edit("SSS Strength", &pkg.body.skin_subsurface_strength, 0.0F, 1.0F);
+        edit("Freckles", &pkg.body.freckles, 0.0F, 1.0F);
+        edit("Age / Weather", &pkg.body.age_wear, 0.0F, 1.0F);
+        edit("Lip Tint", &pkg.body.lip_tint, 0.0F, 1.0F);
+        ImGui::EndTabItem();
     }
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        actions.rebuild_preview = true;
+    if (ImGui::BeginTabItem("Hair")) {
+        static constexpr std::array<const char*, 7U> kHairLabels = {
+            "Bald (Brows/Lashes Only)",
+            "Short Crop",
+            "Spiky",
+            "Bob",
+            "Ponytail",
+            "Mohawk",
+            "Hooded Crop",
+        };
+        int hair_idx = std::clamp(
+            static_cast<int>(pkg.wardrobe.hair_style),
+            0,
+            static_cast<int>(kHairLabels.size() - 1U));
+        studio::property("Hair Groom");
+        if (ImGui::Combo("##Hair Groom", &hair_idx, kHairLabels.data(), static_cast<int>(kHairLabels.size()))) {
+            pkg.wardrobe.hair_style = static_cast<HairStyle>(hair_idx);
+            actions.mark_dirty = true;
+            actions.rebuild_preview = true;
+        }
+        studio::property("Hair Melanin");
+        if (ImGui::ColorEdit3("##Hair Melanin", &pkg.wardrobe.hair_color.x)) {
+            actions.mark_dirty = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            actions.rebuild_preview = true;
+        }
+        if (ImGui::Checkbox("3D Beard Groom", &pkg.wardrobe.has_beard)) {
+            actions.mark_dirty = true;
+            actions.rebuild_preview = true;
+        }
+        if (ImGui::Checkbox("Hair Physics", &pkg.wardrobe.groom.physics)) {
+            actions.mark_dirty = true;
+            actions.rebuild_preview = true;
+        }
+        edit("Hair Density", &pkg.wardrobe.groom.density, 0.15F, 1.5F);
+        edit("Hair Length", &pkg.wardrobe.groom.length, 0.6F, 1.4F);
+        edit("Hair Width", &pkg.wardrobe.groom.width, 0.5F, 1.5F);
+        edit("Hair Clumping", &pkg.wardrobe.groom.clumping);
+        edit("Hair Flyaways", &pkg.wardrobe.groom.flyaways);
+        studio::property("Tip Dye Color");
+        if (ImGui::ColorEdit3("##Tip Dye Color", &pkg.wardrobe.groom.tip_color_srgb.x)) actions.mark_dirty = true;
+        if (ImGui::IsItemDeactivatedAfterEdit()) actions.rebuild_preview = true;
+        edit("Tip Dye Strength", &pkg.wardrobe.groom.tip_dye_strength);
+        edit("Tip Dye Start", &pkg.wardrobe.groom.tip_dye_start, 0.F, 0.95F);
+        edit("Hair Part", &pkg.wardrobe.groom.part, -1.0F, 1.0F);
+        ImGui::TextWrapped("Density controls scalp geometry cost. Changes apply when the slider is released.");
+        if (ImGui::Checkbox("Studio Underwear", &pkg.wardrobe.studio_underwear)) {
+            actions.mark_dirty = true;
+            actions.rebuild_preview = true;
+        }
+        ImGui::EndTabItem();
     }
-    face_slider("Skin Roughness", &pkg.body.skin_roughness, 0.15F, 0.95F);
-    face_slider("SSS Strength", &pkg.body.skin_subsurface_strength, 0.0F, 1.0F);
-    face_slider("Freckles", &pkg.body.freckles, 0.0F, 1.0F);
-    face_slider("Age / Weather", &pkg.body.age_wear, 0.0F, 1.0F);
-    face_slider("Lip Tint", &pkg.body.lip_tint, 0.0F, 1.0F);
+    if (ImGui::BeginTabItem("Sculpt")) {
+        ImGui::Checkbox("Enable Sculpt Brush (LMB)", &sculpt_enabled_);
+        static constexpr std::array<SculptBrushKind, 5U> brushes{
+            SculptBrushKind::inflate, SculptBrushKind::deflate,
+            SculptBrushKind::smooth, SculptBrushKind::grab,
+            SculptBrushKind::flatten};
+        if (ImGui::BeginCombo("Brush", to_token(sculpt_brush_).data())) {
+            for (const SculptBrushKind b : brushes) {
+                if (ImGui::Selectable(to_token(b).data(), b == sculpt_brush_)) {
+                    sculpt_brush_ = b;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        studio::parameter("Brush Radius", &sculpt_radius_, 0.02F, 0.30F, "%.3f");
+        studio::parameter("Brush Strength", &sculpt_strength_, 0.1F, 1.5F, "%.2f");
+        ImGui::Checkbox("Mirror X", &sculpt_mirror_x_);
+        ImGui::TextDisabled("Hold Shift = Smooth, Ctrl = Deflate");
+        ImGui::TextDisabled("Sculpt samples: %zu / %u", pkg.sculpt_strokes.size(), maximum_character_sculpt_samples);
 
-    ImGui::SeparatorText("3D Strand Groom & Studio");
-    static constexpr std::array<const char*, 7U> kHairLabels = {
-        "Bald (Brows/Lashes Only)",
-        "Short Crop",
-        "Spiky",
-        "Bob",
-        "Ponytail",
-        "Mohawk",
-        "Hooded Crop",
-    };
-    int hair_idx = std::clamp(
-        static_cast<int>(pkg.wardrobe.hair_style),
-        0,
-        static_cast<int>(kHairLabels.size() - 1U));
-    if (ImGui::Combo("Hair Groom", &hair_idx, kHairLabels.data(), static_cast<int>(kHairLabels.size()))) {
-        pkg.wardrobe.hair_style = static_cast<HairStyle>(hair_idx);
-        actions.mark_dirty = true;
-        actions.rebuild_preview = true;
+        if (draw_studio_brush_controls(sculpt_history_, pkg.sculpt_strokes, "Clear Sculpt")) {
+            has_last_stroke_pos_ = false;
+            actions.mark_dirty = true;
+            actions.rebuild_preview = true;
+        }
+        ImGui::EndTabItem();
     }
-    if (ImGui::ColorEdit3("Hair Melanin", &pkg.wardrobe.hair_color.x)) {
-        actions.mark_dirty = true;
+    if (ImGui::BeginTabItem("Generator")) {
+        ImGui::InputTextMultiline(
+            "##CharPrompt", body_prompt_buf_.data(), body_prompt_buf_.size(),
+            ImVec2(-1.0F, 64.0F));
+        const bool can_ai = !shell.ai_busy();
+        if (studio::action("Generate Anatomy & Face (AI)", can_ai)) {
+            const std::string prompt_str = body_prompt_buf_.data();
+            const std::uint64_t seed = pkg.identity.seed;
+            shell.enqueue_ai_generation("Body & Face",
+                [prompt_str, seed](const OllamaBridgeConfig& cfg,
+                                   CharacterPackage& target,
+                                   CharacterAiGenerationResult& res) {
+                    return ai_generate_body_spec(prompt_str, seed, cfg, target, res);
+                });
+        }
+        ImGui::Checkbox("Include AI Outfit", &full_ai_include_outfit_);
+        if (studio::action("Generate Full Character (AI)", can_ai, false)) {
+            const std::string prompt_str = body_prompt_buf_.data();
+            const bool include_outfit = full_ai_include_outfit_;
+            const std::uint64_t seed = pkg.identity.seed;
+            shell.enqueue_ai_generation("Full Character",
+                [prompt_str, include_outfit, seed](
+                    const OllamaBridgeConfig& cfg,
+                    CharacterPackage& target,
+                    CharacterAiGenerationResult& res) {
+                    return run_full_character_ai_pipeline(
+                        prompt_str, include_outfit, seed, cfg, target, res);
+                });
+        }
+        ImGui::EndTabItem();
     }
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        actions.rebuild_preview = true;
-    }
-    if (ImGui::Checkbox("3D Beard Groom", &pkg.wardrobe.has_beard)) {
-        actions.mark_dirty = true;
-        actions.rebuild_preview = true;
-    }
-    if (ImGui::Checkbox("Hair Physics", &pkg.wardrobe.groom.physics)) {
-        actions.mark_dirty = true;
-        actions.rebuild_preview = true;
-    }
-    face_slider("Hair Density", &pkg.wardrobe.groom.density, 0.15F, 1.5F);
-    face_slider("Hair Length", &pkg.wardrobe.groom.length, 0.6F, 1.4F);
-    face_slider("Hair Width", &pkg.wardrobe.groom.width, 0.5F, 1.5F);
-    face_slider("Hair Clumping", &pkg.wardrobe.groom.clumping);
-    face_slider("Hair Flyaways", &pkg.wardrobe.groom.flyaways);
-    if (ImGui::ColorEdit3("Tip Dye Color", &pkg.wardrobe.groom.tip_color_srgb.x)) actions.mark_dirty = true;
-    if (ImGui::IsItemDeactivatedAfterEdit()) actions.rebuild_preview = true;
-    face_slider("Tip Dye Strength", &pkg.wardrobe.groom.tip_dye_strength);
-    face_slider("Tip Dye Start", &pkg.wardrobe.groom.tip_dye_start, 0.F, 0.95F);
-    face_slider("Hair Part", &pkg.wardrobe.groom.part, -1.0F, 1.0F);
-    ImGui::TextWrapped("Density controls scalp geometry cost. Changes apply when the slider is released.");
-    if (ImGui::Checkbox("Studio Underwear", &pkg.wardrobe.studio_underwear)) {
-        actions.mark_dirty = true;
-        actions.rebuild_preview = true;
-    }
+    ImGui::EndTabBar();
 }
 
 void CharacterStudioApplication::draw_anatomy_bottom(
@@ -750,9 +764,8 @@ void CharacterStudioApplication::draw_wardrobe_left(
     CharacterStudioShell& shell,
     CharacterToolFrameActions& actions) {
     CharacterPackage& pkg = shell.package();
-    const EditorUiKit& kit = shell.ui_kit();
 
-    kit.section_header(EditorIcon::material, "Modular Wardrobe");
+    ImGui::SeparatorText("Modular Wardrobe");
 
     static constexpr std::array<TopGarmentStyle, 6U> tops{
         TopGarmentStyle::none, TopGarmentStyle::tunic, TopGarmentStyle::jacket,
@@ -829,18 +842,15 @@ void CharacterStudioApplication::draw_wardrobe_left(
     toggle("Occlude Covered Body", &pkg.wardrobe.occlude_covered_body);
 
     auto thickness_slider = [&](const char* label, float* v) {
-        if (ImGui::SliderFloat(label, v, 0.004F, 0.045F, "%.3f")) {
-            actions.mark_dirty = true;
-        }
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            actions.rebuild_preview = true;
-        }
+        const auto change = studio::parameter(label, v, 0.004F, 0.045F, "%.3f");
+        if (change.changed) actions.mark_dirty = true;
+        if (change.finished) actions.rebuild_preview = true;
     };
     thickness_slider("Top Thickness", &pkg.wardrobe.top_thickness);
     thickness_slider("Bottom Thickness", &pkg.wardrobe.bottom_thickness);
 
     ImGui::Separator();
-    kit.section_header(EditorIcon::renderer, "PBR Materials & Palette");
+    ImGui::SeparatorText("PBR Materials & Palette");
     static constexpr std::array<OutfitMaterialPreset, 6U> mats{
         OutfitMaterialPreset::cloth_linen, OutfitMaterialPreset::leather,
         OutfitMaterialPreset::denim, OutfitMaterialPreset::tactical_weave,
@@ -879,28 +889,21 @@ void CharacterStudioApplication::draw_wardrobe_left(
     color_edit("Accent Trim", &pkg.wardrobe.accent_color.x);
     color_edit("Footwear Color", &pkg.wardrobe.footwear_color.x);
     color_edit("Hair Color", &pkg.wardrobe.hair_color.x);
-    if (ImGui::SliderFloat("Wear & Tear", &pkg.wardrobe.wear_and_tear, 0.0F, 1.0F)) {
-        actions.mark_dirty = true;
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-        actions.rebuild_preview = true;
-    }
+    const auto wear = studio::parameter("Wear & Tear", &pkg.wardrobe.wear_and_tear, 0.0F, 1.0F);
+    if (wear.changed) actions.mark_dirty = true;
+    if (wear.finished) actions.rebuild_preview = true;
 }
 
 void CharacterStudioApplication::draw_wardrobe_right(
     CharacterStudioShell& shell,
     CharacterToolFrameActions& actions) {
     CharacterPackage& pkg = shell.package();
-    const EditorUiKit& kit = shell.ui_kit();
 
-    kit.section_header(EditorIcon::add, "AI Wardrobe Stylist");
+    ImGui::SeparatorText("AI Wardrobe Stylist");
     ImGui::InputTextMultiline(
         "##OutfitPrompt", outfit_prompt_buf_.data(), outfit_prompt_buf_.size(),
         ImVec2(-1.0F, 64.0F));
-    if (kit.action_button(
-            "GenOutfitAi", EditorIcon::play,
-            shell.ai_busy() ? "Generating..." : "Style Outfit (AI)",
-            EditorButtonStyle::primary, !shell.ai_busy())) {
+    if (studio::action("Style Outfit (AI)", !shell.ai_busy())) {
         const std::string p = outfit_prompt_buf_.data();
         const std::uint64_t seed = pkg.identity.seed;
         shell.enqueue_ai_generation("Wardrobe & Palette",
@@ -912,7 +915,7 @@ void CharacterStudioApplication::draw_wardrobe_right(
     }
 
     ImGui::Separator();
-    kit.section_header(EditorIcon::material, "3D PBR Texture Paint");
+    ImGui::SeparatorText("3D PBR Texture Paint");
     ImGui::Checkbox("Enable 3D Paint Brush (LMB)", &paint_enabled_);
     static constexpr std::array<CharacterPaintMode, 4U> modes{
         CharacterPaintMode::color, CharacterPaintMode::scar,
@@ -949,9 +952,9 @@ void CharacterStudioApplication::draw_wardrobe_right(
         }
     }
     const bool uv_brush = paint_auto_target_ || paint_pinned_target_ != CharacterPaintTarget::skin || !paint_skin_in_3d_;
-    if (uv_brush) ImGui::SliderFloat("UV Radius", &paint_radius_uv_, 0.01F, 0.18F, "%.3f");
-    ImGui::SliderFloat("Hardness", &paint_hardness_, 0.05F, 1.0F, "%.2f");
-    ImGui::SliderFloat("Strength", &paint_strength_, 0.05F, 1.0F, "%.2f");
+    if (uv_brush) studio::parameter("UV Radius", &paint_radius_uv_, 0.01F, 0.18F, "%.3f");
+    studio::parameter("Hardness", &paint_hardness_, 0.05F, 1.0F, "%.2f");
+    studio::parameter("Strength", &paint_strength_, 0.05F, 1.0F, "%.2f");
     ImGui::ColorEdit4("Paint Color", &paint_color_.x);
     if (uv_brush) ImGui::Checkbox("Mirror U", &paint_mirror_u_);
     ImGui::TextDisabled("Paint samples: %zu / %u", pkg.paint_strokes.size(), maximum_character_paint_samples);
@@ -1076,15 +1079,14 @@ void CharacterStudioApplication::draw_acting_left(
     CharacterStudioShell& shell,
     CharacterToolFrameActions& actions) {
     CharacterPackage& pkg = shell.package();
-    const EditorUiKit& kit = shell.ui_kit();
 
-    kit.section_header(EditorIcon::play, "Motion Matching");
+    ImGui::SeparatorText("Motion Matching");
     shell.draw_motion_matching_controls();
     if (ImGui::Checkbox("Use in cooked prefabs", &pkg.acting.motion_matching)) {
         actions.mark_dirty = true;
     }
 
-    kit.section_header(EditorIcon::play, "Animation Clips");
+    ImGui::SeparatorText("Animation Clips");
     const auto& clips = shell.preview_clips();
     if (ImGui::BeginChild("##ClipList", ImVec2(-1.0F, 165.0F), ImGuiChildFlags_Borders)) {
         for (const AnimationClip& clip : clips) {
@@ -1109,7 +1111,7 @@ void CharacterStudioApplication::draw_acting_left(
     }
 
     ImGui::Separator();
-    kit.section_header(EditorIcon::renderer, "Temperament & Locomotion");
+    ImGui::SeparatorText("Temperament & Locomotion");
     static constexpr std::array<CharacterTemperament, 6U> temps{
         CharacterTemperament::neutral, CharacterTemperament::warm,
         CharacterTemperament::stern, CharacterTemperament::cheerful,
@@ -1125,12 +1127,9 @@ void CharacterStudioApplication::draw_acting_left(
         ImGui::EndCombo();
     }
     auto acting_slider = [&](const char* label, float* v, float mn, float mx) {
-        if (ImGui::SliderFloat(label, v, mn, mx, "%.2f")) {
-            actions.mark_dirty = true;
-        }
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            actions.rebuild_preview = true;
-        }
+        const auto change = studio::parameter(label, v, mn, mx, "%.2f");
+        if (change.changed) actions.mark_dirty = true;
+        if (change.finished) actions.rebuild_preview = true;
     };
     acting_slider("Walk m/s", &pkg.acting.walk_speed_mps, 0.8F, 3.5F);
     acting_slider("Run m/s", &pkg.acting.run_speed_mps, 2.5F, 8.5F);
@@ -1140,17 +1139,17 @@ void CharacterStudioApplication::draw_acting_left(
     acting_slider("Blink Interval", &pkg.acting.blink_interval_seconds, 0.8F, 10.0F);
 
     ImGui::Separator();
-    kit.section_header(EditorIcon::camera, "Facial Rig & Visemes");
+    ImGui::SeparatorText("Facial Rig & Visemes");
     FacialPreviewParams& fp = shell.preview_facial();
-    ImGui::SliderFloat("Smile", &fp.smile, 0.0F, 1.0F);
-    ImGui::SliderFloat("Frown", &fp.frown, 0.0F, 1.0F);
-    ImGui::SliderFloat("Brow Raise", &fp.brow_raise, 0.0F, 1.0F);
-    ImGui::SliderFloat("Eye Blink", &fp.eye_blink, 0.0F, 1.0F);
-    ImGui::SliderFloat("Jaw Open", &fp.jaw_open, 0.0F, 1.0F);
-    ImGui::SliderFloat("Lip Round", &fp.lip_round, 0.0F, 1.0F);
-    ImGui::SliderFloat("Lip Wide", &fp.lip_wide, 0.0F, 1.0F);
-    ImGui::SliderFloat("Eye Look X", &fp.eye_look.x, -1.0F, 1.0F);
-    ImGui::SliderFloat("Eye Look Y", &fp.eye_look.y, -1.0F, 1.0F);
+    studio::parameter("Smile", &fp.smile, 0.0F, 1.0F);
+    studio::parameter("Frown", &fp.frown, 0.0F, 1.0F);
+    studio::parameter("Brow Raise", &fp.brow_raise, 0.0F, 1.0F);
+    studio::parameter("Eye Blink", &fp.eye_blink, 0.0F, 1.0F);
+    studio::parameter("Jaw Open", &fp.jaw_open, 0.0F, 1.0F);
+    studio::parameter("Lip Round", &fp.lip_round, 0.0F, 1.0F);
+    studio::parameter("Lip Wide", &fp.lip_wide, 0.0F, 1.0F);
+    studio::parameter("Eye Look X", &fp.eye_look.x, -1.0F, 1.0F);
+    studio::parameter("Eye Look Y", &fp.eye_look.y, -1.0F, 1.0F);
     if (ImGui::Button("Apply Defaults to Pkg")) {
         pkg.acting.default_smile = fp.smile;
         pkg.acting.default_brow_raise = fp.brow_raise;
@@ -1167,16 +1166,12 @@ void CharacterStudioApplication::draw_acting_right(
     CharacterStudioShell& shell,
     CharacterToolFrameActions& actions) {
     CharacterPackage& pkg = shell.package();
-    const EditorUiKit& kit = shell.ui_kit();
 
-    kit.section_header(EditorIcon::add, "AI Acting & Dialogue Writer");
+    ImGui::SeparatorText("AI Acting & Dialogue Writer");
     ImGui::InputTextMultiline(
         "##ActPrompt", act_prompt_buf_.data(), act_prompt_buf_.size(),
         ImVec2(-1.0F, 56.0F));
-    if (kit.action_button(
-            "GenActAi", EditorIcon::play,
-            shell.ai_busy() ? "Writing..." : "Generate Acting & Dialogue (AI)",
-            EditorButtonStyle::primary, !shell.ai_busy())) {
+    if (studio::action("Generate Acting & Dialogue (AI)", !shell.ai_busy())) {
         const std::string p = act_prompt_buf_.data();
         const std::uint64_t seed = pkg.identity.seed;
         shell.enqueue_ai_generation("Acting, Voice & Dialogue",
@@ -1188,27 +1183,27 @@ void CharacterStudioApplication::draw_acting_right(
     }
 
     ImGui::Separator();
-    kit.section_header(EditorIcon::renderer, "Formant Voice Synthesizer");
-    if (ImGui::SliderFloat("Pitch (Hz)", &pkg.voice.pitch_hz, 70.0F, 260.0F, "%.0f")) {
+    ImGui::SeparatorText("Formant Voice Synthesizer");
+    if (studio::parameter("Pitch (Hz)", &pkg.voice.pitch_hz, 70.0F, 260.0F, "%.0f").changed) {
         actions.mark_dirty = true;
     }
-    if (ImGui::SliderFloat("Speech Rate", &pkg.voice.speech_rate, 0.55F, 1.75F, "%.2f")) {
+    if (studio::parameter("Speech Rate", &pkg.voice.speech_rate, 0.55F, 1.75F, "%.2f").changed) {
         actions.mark_dirty = true;
     }
-    if (ImGui::SliderFloat("Cadence", &pkg.voice.cadence_variance, 0.0F, 1.0F, "%.2f")) {
+    if (studio::parameter("Cadence", &pkg.voice.cadence_variance, 0.0F, 1.0F, "%.2f").changed) {
         actions.mark_dirty = true;
     }
-    if (ImGui::SliderFloat("Breathiness", &pkg.voice.breathiness, 0.0F, 1.0F, "%.2f")) {
+    if (studio::parameter("Breathiness", &pkg.voice.breathiness, 0.0F, 1.0F, "%.2f").changed) {
         actions.mark_dirty = true;
     }
-    if (ImGui::SliderFloat("Warmth", &pkg.voice.warmth, 0.0F, 1.0F, "%.2f")) {
+    if (studio::parameter("Warmth", &pkg.voice.warmth, 0.0F, 1.0F, "%.2f").changed) {
         actions.mark_dirty = true;
     }
 
     ImGui::Checkbox("Audition Russian (RU) Line", &preview_russian_);
 
     ImGui::Separator();
-    kit.section_header(EditorIcon::environment, "Dialogue Graph (EN / RU)");
+    ImGui::SeparatorText("Dialogue Graph (EN / RU)");
     if (ImGui::BeginCombo("Entry Node", pkg.dialogue.entry_node_id.c_str())) {
         for (const DialogueNodeSpec& n : pkg.dialogue.nodes) {
             const bool sel = (n.id == pkg.dialogue.entry_node_id);
@@ -1280,13 +1275,13 @@ void CharacterStudioApplication::draw_acting_right(
             }
             ImGui::EndCombo();
         }
-        if (ImGui::SliderFloat("Node Smile", &node.smile, 0.0F, 1.0F, "%.2f")) {
+        if (studio::parameter("Node Smile", &node.smile, 0.0F, 1.0F, "%.2f").changed) {
             actions.mark_dirty = true;
         }
-        if (ImGui::SliderFloat("Node Brow", &node.brow_raise, 0.0F, 1.0F, "%.2f")) {
+        if (studio::parameter("Node Brow", &node.brow_raise, 0.0F, 1.0F, "%.2f").changed) {
             actions.mark_dirty = true;
         }
-        if (ImGui::SliderFloat("Node Frown", &node.frown, 0.0F, 1.0F, "%.2f")) {
+        if (studio::parameter("Node Frown", &node.frown, 0.0F, 1.0F, "%.2f").changed) {
             actions.mark_dirty = true;
         }
 
@@ -1344,9 +1339,7 @@ void CharacterStudioApplication::draw_acting_right(
             }
         }
 
-        if (kit.action_button(
-                "SpeakLine", EditorIcon::play, "Synthesize, Speak & Lip-Sync",
-                EditorButtonStyle::primary)) {
+        if (studio::action("Synthesize, Speak & Lip-Sync")) {
             const std::string& line = (preview_russian_ && !node.text_ru.empty())
                 ? node.text_ru
                 : node.text;
@@ -1404,9 +1397,8 @@ void CharacterStudioApplication::draw_cook_left(
     CharacterStudioShell& shell,
     CharacterToolFrameActions& /*actions*/) {
     const CharacterPackage& pkg = shell.package();
-    const EditorUiKit& kit = shell.ui_kit();
 
-    kit.section_header(EditorIcon::import_asset, "Compiler & Publication Settings");
+    ImGui::SeparatorText("Compiler & Publication Settings");
     ImGui::TextDisabled("Target Project:");
     ImGui::TextWrapped("%s", shell.project_directory().generic_string().c_str());
     ImGui::Spacing();
@@ -1422,10 +1414,7 @@ void CharacterStudioApplication::draw_cook_left(
     ImGui::Checkbox("Verify Cooked Assets via Engine Loaders", &cook_verify_outputs_);
 
     ImGui::Spacing();
-    if (kit.action_button(
-            "CookPublishBtn", EditorIcon::import_asset,
-            "Cook & Publish to Project", EditorButtonStyle::primary,
-            true, false, ImVec2(-1.0F, 32.0F))) {
+    if (studio::action("Cook & Publish to Project")) {
         CharacterCookOptions opts{};
         opts.texture_resolution = tex_resolution_from_index(cook_tex_res_idx_);
         opts.bake_voice_lines = cook_bake_voice_;
@@ -1437,10 +1426,7 @@ void CharacterStudioApplication::draw_cook_left(
     }
 
     ImGui::Spacing();
-    if (kit.action_button(
-            "DryRunValidateBtn", EditorIcon::play,
-            "Dry-Run Validate Mesh & Rig", EditorButtonStyle::secondary,
-            true, false, ImVec2(-1.0F, 30.0F))) {
+    if (studio::action("Dry-Run Validate Mesh & Rig", true, false)) {
         CharacterPackage sanitized = pkg;
         sanitize_character_package(sanitized);
         const CharacterMeshBuildResult mesh = build_character_mesh(sanitized);
@@ -1469,7 +1455,7 @@ void CharacterStudioApplication::draw_cook_right(
     CharacterStudioShell& shell,
     CharacterToolFrameActions& /*actions*/) {
     const EditorUiKit& kit = shell.ui_kit();
-    kit.section_header(EditorIcon::folder, "Cooked Asset Manifest & Integrity");
+    ImGui::SeparatorText("Cooked Asset Manifest & Integrity");
 
     const std::optional<CharacterCookReport>& report = shell.last_cook_report();
     if (report.has_value()) {

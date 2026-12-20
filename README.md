@@ -15,7 +15,7 @@ All character workflows live in a single native executable (`nane_character_stud
 
 ## Link a fitted GNM head to an editable character
 
-Open an ordinary `.nanechar.json` package and select **Link GNM Head**. Choose a fitted GNM v4 portrait with the OpenXR NMR1 palette, Head and Chest joints and sibling material files. Save the package next to the project. Keep the source portrait and its dependencies in place. The package stores a relative `gnm_head` path. A project with `assets/hero.naneasset.json` and `characters/hero.nanechar.json` also opens the linked package when the selected portrait matches the saved reference.
+Open an ordinary `.nanechar.json` package and select **Character → Link GNM Head**. Choose a fitted GNM v4 portrait with the OpenXR NMR1 palette, Head and Chest joints and sibling material files. Save the package next to the project. Keep the source portrait and its dependencies in place. The package stores a relative `gnm_head` path. A project with `assets/hero.naneasset.json` and `characters/hero.nanechar.json` also opens the linked package when the selected portrait matches the saved reference.
 
 Anatomy controls deform the linked head on the native body. Wardrobe controls regenerate the clothes. Short Crop uses the portrait hair. For portraits with a ribbed shirt, **Knit collar** adds it to the jacket, coat or hoodie. The **Acting & Dialogue** workspace lists portrait takes alongside locomotion. Expand **OpenXR facial channels** to pin individual weights. Save persists the pins and Cook bakes them into exported clips. The original portrait is unchanged. Automatic LOD remapping is disabled for these models because the morph stream depends on original vertex order. Ordinary unlinked characters keep their regular LOD pipeline.
 
@@ -23,7 +23,7 @@ The editor joins the head and body along a shared neck contour. For a two-view f
 
 ## Open a cooked character in the editor
 
-Use **Import**, **Ctrl+O**, or drop a skinned `.naneasset.json` onto the studio window. Keep its mesh, skeleton, animations, materials, textures and optional NMR1 file in the original asset tree. You can also launch directly with `nane_character_studio.exe --project C:\Game --character C:\Game\assets\actors\hero.naneasset.json --focus-face`. Use a NaneTools SDK with `load_model_with_morphs` and the NMR1 skinning shader.
+Use **File → Open or import**, **Ctrl+O**, or drop a skinned `.naneasset.json` onto the studio window. Keep its mesh, skeleton, animations, materials, textures and optional NMR1 file in the original asset tree. You can also launch directly with `nane_character_studio.exe --project C:\Game --character C:\Game\assets\actors\hero.naneasset.json --focus-face`. Use a NaneTools SDK with `load_model_with_morphs` and the NMR1 skinning shader.
 
 The editor shows the original geometry, material slots, clips and available morph controls. Right-drag to orbit, middle-drag to pan, use the wheel to zoom, **F** to frame the mesh and **G** to focus on the face. Select a clip, press **Space** or drag the timeline. Moving a morph slider pins its weight over the animation. Uncheck it to resume following the clip. **Save Pose** or **Ctrl+S** saves pins beside the model in `hero.nanepose.json`. The editor restores those pins on open. This leaves game assets unchanged. Procedural generation, sculpting, painting and cooking require the source `.nanechar.json` package. Separate performance voice tracks play in performance mode.
 
@@ -59,12 +59,16 @@ Shortcuts in the GUI:
 - `Ctrl+Z` undoes the last brush gesture in the active sculpt or paint workspace. `Ctrl+Y` or `Ctrl+Shift+Z` redoes it. Clear is also reversible. The studio remembers 32 gestures per layer. On reopening a package each saved dab can be removed individually.
 - `Ctrl+N`: Create New Character modal
 - `F` frames the full body.
-- `G` frames the face. Anatomy & Groom opens in this view.
+- `G` frames the face. Editable characters open in the full-body view by default.
 - `Space`: Play/Pause shared clip playback
 
-Studio top-bar controls also expose **Project Character Selector**, **Refresh**, **New**, **Save**, **Cook & Verify**, unsaved-change protection on character switching, and shared bottom transport (`Play/Pause`, `Bind Pose`, clip selector, camera reset).
+The top toolbar selects the character and workspace, controls **Skeleton** and **Bind pose**, and starts **Cook & Verify**. The right-hand **Character** and **Properties** panels are dockable. **View → Reset layout** restores the default arrangement. Expand **Local AI settings** in Properties to configure Ollama.
 
-In **Anatomy & Groom**, **Randomize Appearance** picks a new seed and previews a new face, body proportions, skin tone and hairstyle for the selected gender and archetype. **Save** stores the result in the current character package. Editing **Seed** directly refreshes procedural details while preserving the authored appearance settings.
+Use **Grid** or **View → Studio grid** to toggle the studio floor. The 10 cm grid has fine 5 cm subdivisions, stronger marks every 50 cm and 1 m and fades into the background at the edges. The studio creates this stage in a temporary preview folder. Saving or cooking a character leaves it out of the project.
+
+Choose a clip below the viewport. Drag the time ruler to pause and scrub the pose, or use **Reset** to return to the start. The ruler shows 30 divisions per second independently of rendering speed. Motion matching drives the playhead automatically until you select a clip.
+
+In **Anatomy & Groom**, **Randomize** picks a new seed and previews a new face, body proportions, skin tone and hairstyle for the selected gender and archetype. **Save** stores the result in the current character package. Editing **Seed** directly refreshes procedural details while preserving the authored appearance settings.
 
 Sculpt supports 2,048 samples per character and surface paint supports 4,096. Both use the same limits as the package format. Editing or switching characters during background AI generation keeps the newer work. The status bar reports a discarded result.
 
@@ -207,11 +211,11 @@ Pass `--mcp-stdio` to expose JSON-RPC 2.0 MCP tools on stdin/stdout (`serverInfo
 
 The Windows x64 ZIP includes the runtime. Extract the entire archive and start `nane_character_studio.exe` or install it from Nain Launcher.
 
-Source builds require Visual Studio 2022 Desktop development with C++, CMake and the Release NaneTools SDK with [NMR1 morph support](https://github.com/nan-engine/nane/blob/ba7576242b5d8589c47b0519c61115bb8e03a407/docs/CHARACTER_MORPHS.md). Character Studio 0.1.2 uses [nane ba75762](https://github.com/nan-engine/nane/tree/ba7576242b5d8589c47b0519c61115bb8e03a407). The stock 0.1.16 SDK predates that API. With the matching engine checkout built in a sibling `nane` directory, run these commands from the Character Studio repository in a Windows command prompt.
+Source builds require Visual Studio 2022 Desktop development with C++, CMake and the Release NaneTools SDK with [NMR1 morph support](https://github.com/nan-engine/nane/blob/ba7576242b5d8589c47b0519c61115bb8e03a407/docs/CHARACTER_MORPHS.md). Character Studio 0.1.3 uses [NaneTools 0.1.17](https://github.com/nan-engine/nane/releases/tag/0.1.17). With the matching engine checkout built in a sibling `nane` directory, run these commands from the Character Studio repository in a Windows command prompt.
 
 ```cmd
-cmake --install ..\nane\build\windows-release --component NaneTools --prefix "%LOCALAPPDATA%\nane\SDK\character-0.1.2\windows-release"
-set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\character-0.1.2\windows-release\cmake"
+cmake --install ..\nane\build\windows-release --component NaneTools --prefix "%LOCALAPPDATA%\nane\SDK\0.1.17\windows-release"
+set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\0.1.17\windows-release\cmake"
 scripts\build_windows.cmd
 ```
 

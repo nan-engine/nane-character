@@ -1,22 +1,22 @@
 cmake_minimum_required(VERSION 3.22)
-project(character_studio VERSION 0.1.2 LANGUAGES C CXX)
+project(character_studio VERSION 0.1.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(NaneTools CONFIG REQUIRED)
-find_package(NaneUiKit 1 CONFIG QUIET HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../nane-ui-kit" "${NaneTools_DIR}/../ui-kit")
+find_package(NaneUiKit 1.1 CONFIG QUIET HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../nane-ui-kit" "${NaneTools_DIR}/../ui-kit")
 if(NOT NaneUiKit_FOUND)
     include(FetchContent)
     if(POLICY CMP0135)
         cmake_policy(SET CMP0135 NEW)
     endif()
-    # Nane UI Kit 1.0.0 for standalone checkouts and older SDKs.
+    # Nane UI Kit 1.1.0 for standalone checkouts and older SDKs.
     FetchContent_Declare(nane_ui_kit
-        URL https://codeload.github.com/nan-engine/nane-ui-kit/tar.gz/81d5276d1709fe277480b0b9f2d7f3b3a03c6ed8
-        URL_HASH SHA256=689392c0d490d5bedfa09cad7359563f18cd2f0a07c98a43bd1d985af4c77575)
+        URL https://codeload.github.com/nan-engine/nane-ui-kit/tar.gz/2790c70c5730597f67d848c2c367199ac4b3575a
+        URL_HASH SHA256=49fc276db6aaf98b068958762161337b1eb104ae363d21dcd385a6c416a60d7b)
     FetchContent_MakeAvailable(nane_ui_kit)
     set(NaneUiKit_DIR "${nane_ui_kit_SOURCE_DIR}")
-    find_package(NaneUiKit 1 CONFIG REQUIRED NO_DEFAULT_PATH)
+    find_package(NaneUiKit 1.1 CONFIG REQUIRED NO_DEFAULT_PATH)
 endif()
 include(CTest)
 
@@ -33,6 +33,7 @@ add_library(character_studio_authoring STATIC
     src/character_surface_picker.cpp
     src/character_wardrobe_mesh.cpp
     src/character_wardrobe_textures.cpp
+    src/studio_grid.cpp
 )
 target_include_directories(character_studio_authoring PUBLIC src)
 target_link_libraries(character_studio_authoring PUBLIC nane::engine PRIVATE winhttp meshoptimizer)

@@ -17,6 +17,7 @@
 #include "project_system.hpp"
 #include "scene_document.hpp"
 #include "skeletal_animation.hpp"
+#include "studio_grid.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -83,6 +84,31 @@ struct ScopedTempDir final {
             return false;                                                       \
         }                                                                       \
     } while (false)
+
+bool test_studio_stage_assets() {
+    ScopedTempDir tmp("nane_char_stage");
+    std::string error;
+    NANE_EXPECT(nane::studio::write_stage(tmp.dir, error), error);
+    const auto model = nane::load_cooked_model_asset(tmp.dir, nane::studio::stage_asset(true));
+    NANE_EXPECT(static_cast<bool>(model), model.error().message);
+    const auto plain = nane::load_cooked_model_asset(tmp.dir, nane::studio::stage_asset(false));
+    NANE_EXPECT(static_cast<bool>(plain), plain.error().message);
+    const auto& scene = model.value();
+    NANE_EXPECT(scene.submeshes.size() == 2 && scene.materials.size() == 2,
+                "The studio stage must have a ruler and a separate horizon.");
+    const auto& other = plain.value().materials;
+    NANE_EXPECT(other.size() == 2 && other[0].base_color_texture != scene.materials[0].base_color_texture &&
+                other[1].base_color_texture == scene.materials[1].base_color_texture,
+                "Toggling the grid should replace only the floor texture.");
+    for (const auto& layer : scene.materials) {
+        NANE_EXPECT(layer.base_color_texture.has_value(), "Missing studio texture.");
+        const auto texture = nane::load_cooked_texture_asset(tmp.dir, *layer.base_color_texture);
+        NANE_EXPECT(static_cast<bool>(texture), texture.error().message);
+        NANE_EXPECT(std::filesystem::is_regular_file(tmp.dir / texture.value().source_relative_path),
+                    "The stage must contain both texture sources.");
+    }
+    return true;
+}
 
 bool test_non_destructive_handoff_and_foreign_fields() {
     ScopedTempDir tmp("nane_char_handoff");
@@ -3043,6 +3069,7 @@ bool test_production_wardrobe_geometry_materials_and_uv_isolation() {
 } // namespace
 
 int main() {
+    if (!test_studio_stage_assets()) return 12;
     if (!test_base_library_and_detail_tiers()) return 11;
     if (!test_randomize_character_appearance()) return 1;
     if (!test_skin_paint_across_uv_seams()) return 1;
