@@ -1,0 +1,1973 @@
+#include "character_studio_shell.hpp"
+#include "character_gnm_head.hpp"
+#include "imported_publication.hpp"
+#include "studio_widgets.hpp"
+#include <algorithm>
+#include <bit>
+#include <type_traits>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <stdexcept>
+#include <glm/gtc/matrix_transform.hpp>
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+
+namespace nane {
+namespace {
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+using Path = fs::path;
+std::string utf8(const Path& p) {
+    auto text = p.generic_u8string();
+    return {text.begin(), text.end()};
+}
+Path path(std::string_view s) {
+    return Path(std::u8string(s.begin(), s.end()));
+}
+template<std::size_t N>
+void assign(std::array<char, N>& out, std::string_view text) {
+    const auto size = std::min(N - 1, text.size());
+    std::copy_n(text.begin(), size, out.begin());
+    out[size] = 0;
+}
+std::string lower(std::string s) {
+    for (auto& ch : s) if (ch >= 'A' && ch <= 'Z') ch = char(ch + 'a' - 'A');
+    return s;
+}
+Json read(const Path& p) {
+    std::error_code ec;
+    if (fs::file_size(p, ec) > 4 * 1024 * 1024 || ec) return Json::object();
+    std::ifstream stream(p, std::ios::binary);
+    auto j = Json::parse(stream, nullptr, false);
+    return j.is_object() || j.is_array() ? j : Json::object();
+}
+void write(const Path& p, const Json& j) {
+    std::ofstream f(p, std::ios::binary);
+    f << j.dump(2);
+    f.close();
+    if (!f) throw std::runtime_error("Cannot write " + utf8(p));
+}
+std::string field(const Json& j, const char* key, std::string fallback = {}) {
+    auto i = j.find(key);
+    return i != j.end() && i->is_string() ? i->get<std::string>() : fallback;
+}
+Path environment(const wchar_t* key) {
+    std::wstring buffer(32768,L'\0');
+    const DWORD length = GetEnvironmentVariableW(key,buffer.data(),DWORD(buffer.size()));
+    if (!length || length>=buffer.size()) return {};
+    buffer.resize(length);
+    return Path(buffer);
+}
+Path local() {
+    return environment(L"LOCALAPPDATA") / L"Kimodo";
+}
+Path home() {
+    const auto value = environment(L"KIMODO_HOME");
+    return !value.empty() ? value : local() / "75ed52d2";
+}
+bool file(const Path& p) {
+    std::error_code ec;
+    return fs::is_regular_file(p, ec);
+}
+Path profile_directory() {
+    // Packaged and standalone processes can see different LocalAppData folders.
+    // A profile outside AppData lets both launchers use the same model files.
+    const auto user = environment(L"USERPROFILE");
+    return user.empty() ? Path{} : user / ".nane/CharacterStudio";
+}
+Path preferences() {
+    const auto shared = profile_directory();
+    if (!shared.empty() && file(shared / "kimodo.json")) return shared / "kimodo.json";
+    return local().parent_path() / "nane/CharacterStudio/kimodo.json";
+}
+Path cpp_weights() {
+    const auto shared = profile_directory();
+    std::error_code ec;
+    if (environment(L"KIMODO_HOME").empty() && !shared.empty() && fs::is_directory(shared / "weights",ec))
+        return shared / "weights";
+    return home() / "weights";
+}
+bool inside(const Path& root, const Path& p) {
+    std::error_code ec;
+    const auto dir = fs::weakly_canonical(root, ec);
+    if (ec) return false;
+    const auto resolved = fs::weakly_canonical(p, ec);
+    if (ec) return false;
+    const auto rel = resolved.lexically_relative(dir);
+    return !rel.empty() && !rel.is_absolute() && *rel.begin() != "..";
+}
+// Library membership belongs to a character. A take, game array or embedded
+// clip can still be used by the game or by another character.
+auto removed_clips(const Path& folder) {
+    std::set<std::string, std::less<>> names;
+    const auto index = folder / "removed_clips.json";
+    if (!fs::exists(index)) return names;
+    if (!inside(folder,index)) throw std::runtime_error("Invalid removed clips path.");
+    const auto data = read(index);
+    if (!data.is_array() || !std::ranges::all_of(data, [](const Json& item){return item.is_string();}))
+        throw std::runtime_error("Cannot read " + utf8(index));
+    for (const auto& name : data) names.insert(name.get<std::string>());
+    return names;
+}
+Path pick(SDL_Window* window, const wchar_t* filter, const Path& start) {
+    std::wstring buffer(32768, L'\0');
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof dialog;
+    dialog.hwndOwner = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+        SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    dialog.lpstrFilter = filter;
+    dialog.lpstrInitialDir = start.c_str();
+    dialog.lpstrFile = buffer.data();
+    dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+    dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&dialog) ? Path(buffer.c_str()) : Path{};
+}
+void open_external(const Path& exe, const Path& document = {}) {
+    const auto args = L"\"" + document.wstring() + L"\"";
+    const auto result = ShellExecuteW(nullptr, L"open", exe.c_str(), document.empty() ? nullptr : args.c_str(),
+                                     nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(result) <= 32) throw std::runtime_error("Cannot open " + utf8(exe));
+}
+bool humanoid(const Path& skin) {
+    std::ifstream f(skin, std::ios::binary);
+    std::array<char, 32> header{};
+    if (!f.read(header.data(), header.size()) || std::string_view(header.data(),7) != "VCRSKIN") return false;
+    std::uint32_t count{};
+    std::memcpy(&count, header.data()+12, sizeof count);
+    if (!count || count > max_skeleton_bones) return false;
+    bool body = false, head = false;
+    for (std::uint32_t i=0; i<count; ++i) {
+        std::uint32_t size{};
+        if (!f.read(reinterpret_cast<char*>(&size),4) || size > 1024) return false;
+        std::string name(size, '\0');
+        if (!f.read(name.data(), size) || !f.seekg(108, std::ios::cur)) return false;
+        name = lower(name);
+        body |= name.contains("hips") || name.contains("pelvis") || name.contains("spine") || name.contains("neck");
+        head |= name.contains("head") || name.contains("jaw") || name.starts_with("morph:");
+        if (body && head) return true;
+    }
+    return false;
+}
+Path unique_folder(const Path& root, const Path& base, const std::string& name) {
+    if (!inside(root, base)) throw std::runtime_error("Choose a character inside the project.");
+    fs::create_directories(base);
+    auto slug = sanitize_character_slug(name);
+    if (slug.empty()) slug = "take";
+    // Preserve Cyrillic take names instead of collapsing every name to "character".
+    if (std::ranges::any_of(name,[](unsigned char ch){ return ch>=128; })) {
+        std::wstring text;
+        const auto wide=path(name).wstring();
+        for (wchar_t ch : wide) {
+            if (text.size()>=48 && !(ch>=0xdc00 && ch<=0xdfff)) break;
+            if ((ch>=0x80 && ch!=0x202e) || (ch>=L'0' && ch<=L'9') ||
+                (ch>=L'A' && ch<=L'Z') || (ch>=L'a' && ch<=L'z')) text+=ch;
+            else if (!text.empty() && text.back()!=L'_') text+=L'_';
+        }
+        if (!text.empty()) slug=utf8(Path(text));
+    }
+    for (int i=1; i<=9999; ++i) {
+        const auto folder = base / path(i == 1 ? slug : slug + "_" + std::to_string(i));
+        if (fs::create_directory(folder)) return folder;
+    }
+    throw std::runtime_error("Choose a different name.");
+}
+struct HandleDeleter {
+    void operator()(HANDLE h) const noexcept { if (h) CloseHandle(h); }
+};
+using Handle = std::unique_ptr<void, HandleDeleter>;
+constexpr const char* versions[]{"v1.1","v1","v1.2"};
+
+// DXGI and CUDA do not guarantee the same device ordering on multi-GPU systems.
+// Resolve the optional driver at runtime so machines without CUDA can use GGUF.
+int cuda_device(std::string& label) {
+    std::unique_ptr<std::remove_pointer_t<HMODULE>,decltype(&FreeLibrary)> driver(
+        LoadLibraryExW(L"nvcuda.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32),FreeLibrary);
+    if (!driver) return -1;
+    const auto api = [&]<class F>(const char* name, F) { return std::bit_cast<F>(GetProcAddress(driver.get(),name)); };
+    using Init = int(WINAPI*)(unsigned);
+    using Count = int(WINAPI*)(int*);
+    using Get = int(WINAPI*)(int*,int);
+    using Memory = int(WINAPI*)(std::size_t*,int);
+    using Name = int(WINAPI*)(char*,int,int);
+    using Capability = int(WINAPI*)(int*,int*,int);
+    const auto init=api("cuInit",Init{});
+    const auto count=api("cuDeviceGetCount",Count{});
+    const auto get=api("cuDeviceGet",Get{});
+    const auto memory=api("cuDeviceTotalMem_v2",Memory{});
+    const auto name=api("cuDeviceGetName",Name{});
+    const auto capability=api("cuDeviceComputeCapability",Capability{});
+    int n{};
+    if (!init || !count || !get || !memory || !name || !capability || init(0) || count(&n)) return -1;
+    std::size_t best{};
+    int selected=-1;
+    for (int i=0;i<n;++i) {
+        int id{},major{},minor{};
+        std::size_t bytes{};
+        char description[256]{};
+        if (get(&id,i) || memory(&bytes,id) || name(description,sizeof description,id) ||
+            capability(&major,&minor,id) || major*10+minor<75 || bytes<17ULL*1024*1024*1024 || bytes<=best) continue;
+        best=bytes;
+        selected=i;
+        label=std::string(description)+" / "+std::to_string(bytes>>20)+" MiB / CUDA";
+    }
+    return selected;
+}
+}
+
+struct StudioMotion::Process {
+    Handle job, child;
+    Json request;
+    Path character;
+    bool generation{}, head{};
+    std::chrono::steady_clock::time_point started{};
+    std::chrono::steady_clock::time_point next_poll{};
+    double elapsed_seconds() const noexcept {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+    }
+    ~Process() {
+        job.reset();
+        if (child) WaitForSingleObject(child.get(), INFINITE);
+    }
+    void run(const Path& dir) {
+        const auto root = executable_directory().value() / "character_studio/motion";
+        const auto exe = root / "python/python.exe";
+        auto command = L"\"" + exe.wstring() + L"\" -I -B -X utf8 \"" + (root / "studio.py").wstring() + L"\"";
+        job.reset(CreateJobObjectW(nullptr, nullptr));
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // A user-launched Cascadeur session must outlive this short-lived worker.
+        if (field(request,"action")=="open_scene")
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        if (!job || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof limits))
+            throw std::runtime_error("Cannot isolate the animation process.");
+        STARTUPINFOW startup{};
+        startup.cb = sizeof startup;
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, dir.c_str(), &startup, &pi))
+            throw std::runtime_error("Missing Studio runtime or failed to start " + utf8(exe));
+        child.reset(pi.hProcess);
+        Handle thread(pi.hThread);
+        if (!AssignProcessToJobObject(job.get(), child.get()) || ResumeThread(thread.get()) == DWORD(-1)) {
+            TerminateProcess(child.get(), 1);
+            throw std::runtime_error("Failed to start animation worker.");
+        }
+    }
+};
+
+StudioMotion::StudioMotion() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        SIZE_T best{};
+        bool nvidia{};
+        for (UINT i=0;; ++i) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (FAILED(factory->EnumAdapters1(i, &adapter))) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+            nvidia |= desc.VendorId == 0x10de;
+            if (desc.DedicatedVideoMemory > best) {
+                best = desc.DedicatedVideoMemory;
+                device = utf8(Path(desc.Description)) + " / " + std::to_string(best >> 20) + " MiB";
+            }
+        }
+        if (nvidia) gpu = cuda_device(device);
+    }
+    config = read(preferences());
+    if (!config.is_object()) config = Json::object();
+    enabled = !config.contains("enabled") || config["enabled"] != false;
+    backend = config["backend"] == "cpp" ? 1 : config["backend"] == "nvidia" ? 2 : 0;
+    model = config["model"] == "seed" ? 1 : 0;
+    version = config["version"] == "v1" ? 1 : config["version"] == "v1.2" ? 2 : 0;
+    detect();
+    check_face_models();
+}
+StudioMotion::~StudioMotion() = default;
+void StudioMotion::stop() noexcept {
+    process.reset();
+    identity_edit = applied_identity;
+}
+
+void StudioMotion::check_face_models() {
+    auto folder = environment(L"NANE_FACE_HOME");
+    if (folder.empty()) folder = profile_directory() / "face-v4";
+    const auto present = [&](const char* name, std::uintmax_t bytes) {
+        std::error_code ec;
+        return fs::file_size(folder/name, ec) == bytes && !ec;
+    };
+    // Fast inventory only. The isolated worker authenticates each file before inference.
+    gnm_ready = present("gnm_head.npz",53838789) && present("gnm_openxr_head.npz",33613623);
+    glr_ready = present("glr.tflite",33359088) && present("glr.json",74506) && present("yunet.onnx",232589);
+    gmr_ready = present("gmr.tflite",1872660656) && present("gmr.json",1615);
+}
+
+bool StudioMotion::face_supported(const CharacterStudioShell& s) const {
+    return !s.imported_ || s.active_skeleton().find_bone_index("morph:jaw_drop") >= 0;
+}
+
+void StudioMotion::include_face_take(CharacterStudioShell& s, const Path& take, bool include) {
+    auto& list = s.package_.face_takes;
+    if (include) {
+        if (list.size() >= 64) { last_error = "Choose up to 64 facial takes for export."; return; }
+        if (std::ranges::find(list,take) == list.end()) list.push_back(take);
+    } else std::erase(list,take);
+    s.mark_package_dirty();
+}
+
+bool StudioMotion::studio_head(const Path& head) {
+    if (head.filename() != "head.naneasset.json") return false;
+    const auto doc = read(head);
+    return field(doc, "mesh") == "head.nanemesh" && field(doc, "morphs") == "head.nanemorph" &&
+        field(doc, "attribution").starts_with("Google GNM v4.0 Head and OpenXR Head");
+}
+
+void StudioMotion::sync_identity(const Path& head) {
+    if (head == identity_head) return;
+    identity_head = head;
+    editable_identity = head.empty() || studio_head(head);
+    applied_identity = {};
+    if (!head.empty() && editable_identity) {
+        const auto recipe = read(head.parent_path() / "gnm_identity.json");
+        if (field(recipe, "schema") == "nane.gnm.identity.v1") {
+            try {
+                const auto& values = recipe.at("adjustments");
+                if (!values.is_array() || values.size() != applied_identity.adjustments.size())
+                    throw std::runtime_error("Invalid GNM adjustments.");
+                applied_identity = {recipe.at("seed").get<int>(), recipe.at("blend").get<float>(),
+                                    values.get<decltype(applied_identity.adjustments)>()};
+                if (applied_identity.seed < 0 || !(applied_identity.blend >= 0 && applied_identity.blend <= 1) ||
+                    std::ranges::any_of(applied_identity.adjustments, [](float v){ return !(v >= -3.f && v <= 3.f); }))
+                    throw std::runtime_error("Invalid GNM settings.");
+            } catch (const std::exception&) {
+                applied_identity = {};
+                editable_identity = false;
+                last_error = "Cannot read the GNM identity settings.";
+            }
+        }
+    }
+    identity_edit = applied_identity;
+}
+
+void StudioMotion::install_head(CharacterStudioShell& s, const Path& portrait, bool editing) {
+    auto previous = s.package_;
+    const auto time = s.preview_time_;
+    const bool paused = s.preview_paused_;
+    s.package_.gnm_head = portrait / "head.naneasset.json";
+    s.package_.gnm_two_view = false;
+    if (!editing) s.package_.morph_controls.clear();
+    try {
+        s.rebuild_preview_assets();
+        if (!s.preview_error_.empty()) throw std::runtime_error(s.preview_error_);
+    } catch (...) {
+        s.package_ = std::move(previous);
+        throw;
+    }
+    s.mark_package_dirty();
+    if (editing) {
+        s.set_preview_time(time);
+        s.preview_paused_ = paused;
+        if (previous.gnm_head.empty()) s.focus_camera_face();
+    } else {
+        s.focus_camera_face();
+        s.set_preview_clip("idle");
+        s.preview_facial_ = {};
+        current.clear();
+        sync_selection(s);
+    }
+    page = StudioPanel::face;
+}
+
+bool StudioMotion::publish_head(CharacterStudioShell& s, std::string& error) {
+    // Keep intermediate variations out of the project. Save and Cook materialize
+    // just the visible portrait, in a new directory separate from its source.
+    if (s.gnm_edit_dir_.dir.empty()) return true;
+    const auto portrait = s.gnm_edit_dir_.dir / "portrait";
+    if (s.package_.gnm_head != portrait / "head.naneasset.json") return true;
+    Path out;
+    std::vector<Path> created;
+    try {
+        out = unique_folder(s.project_directory_,
+            s.project_directory_/"characters/heads"/s.character_path_.stem().stem(), "gnm");
+        const auto copy = [&](const Path& p) {
+            if (!fs::is_regular_file(fs::symlink_status(p))) throw std::runtime_error("Unexpected portrait file.");
+            const auto destination = out / p.filename();
+            fs::copy_file(p, destination);
+            created.push_back(destination);
+        };
+        copy(executable_directory().value() / "character_studio/LICENSES/GOOGLE_GNM.txt");
+        for (const auto& item : fs::directory_iterator(portrait))
+            if (item.path().filename() != "head.naneasset.json") copy(item.path());
+        copy(portrait / "head.naneasset.json");
+        s.package_.gnm_head = out / "head.naneasset.json";
+        identity_head = s.package_.gnm_head;
+        return true;
+    } catch (const std::exception& e) {
+        std::error_code ec;
+        for (const auto& file : created) fs::remove(file, ec);
+        if (!out.empty()) fs::remove(out, ec);
+        error = e.what();
+        return false;
+    }
+}
+
+void draw_head_sliders(CharacterFaceParams& face, CharacterToolFrameActions& actions) {
+    const auto slider = [&](const char* name, float& value, float lo = 0.f, float hi = 1.f) {
+        const auto edit = studio::parameter(name, &value, lo, hi);
+        actions.mark_dirty |= edit.changed;
+        actions.rebuild_preview |= edit.finished;
+    };
+    slider("Head Scale", face.head_scale, .75f, 1.30f);
+    slider("Jaw Width", face.jaw_width);
+    slider("Chin Length", face.chin_length);
+    slider("Cheekbones", face.cheekbone_prominence);
+    slider("Brow Ridge", face.brow_ridge);
+    slider("Nose Length", face.nose_length);
+    slider("Nose Width", face.nose_width);
+    slider("Eye Size", face.eye_size);
+    slider("Eye Spacing", face.eye_spacing);
+    slider("Mouth Width", face.mouth_width);
+    slider("Lip Fullness", face.lip_fullness);
+    if (ImGui::SmallButton("Reset shape")) {
+        const auto eyes = face.eye_color;
+        face = {};
+        face.eye_color = eyes;
+        actions.mark_dirty = actions.rebuild_preview = true;
+    }
+}
+
+bool StudioMotion::edit_identity(CharacterStudioShell& s, const Json& options) {
+    if (process) return false;
+    if (!editable_identity) {
+        last_error = "Choose an editable Studio GNM portrait.";
+        return false;
+    }
+    auto next = options.value("reset", false) ? Identity{} : applied_identity;
+    if (options.contains("seed")) {
+        const auto& value = options.at("seed");
+        if (!value.is_number_integer() || value.get<double>() < 0 || value.get<double>() > 2147483647.)
+            throw std::runtime_error("Seed must be an integer from 0 to 2147483647.");
+        next.seed = value.get<int>();
+        if (next.blend == 0.f) next.blend = 1.f;
+    }
+    next.blend = options.value("blend", next.blend);
+    if (!(next.blend >= 0.f && next.blend <= 1.f)) throw std::runtime_error("Invalid GNM blend.");
+    if (options.contains("adjustments")) {
+        const auto& values = options.at("adjustments");
+        if (!values.is_array() || values.size() != next.adjustments.size())
+            throw std::runtime_error("Expected exactly 253 GNM adjustments.");
+        values.get_to(next.adjustments);
+    }
+    if (options.contains("index")) {
+        const auto& index = options.at("index");
+        if (!index.is_number_integer() || index.get<double>() < 0 || index.get<double>() >= 253)
+            throw std::runtime_error("Expected GNM index 0 to 252.");
+        next.adjustments[index.get<std::size_t>()] = options.at("offset").get<float>();
+    }
+    if (std::ranges::any_of(next.adjustments, [](float x){ return !(x >= -3.f && x <= 3.f); }))
+        throw std::runtime_error("Use GNM offsets from -3 to 3.");
+    return start(s, {{"action","face_identity"}, {"seed",next.seed}, {"blend",next.blend},
+                     {"adjustments",next.adjustments}});
+}
+
+void StudioMotion::identity_panel(CharacterStudioShell& s) {
+    if (!studio::section("GNM identity")) return;
+    if (!editable_identity) {
+        ImGui::TextWrapped("Seed editing requires a head generated by Studio.");
+        return;
+    }
+    if (!gnm_ready) ImGui::TextDisabled("Install the Google face models to edit seeds.");
+    ImGui::BeginDisabled(process || !gnm_ready);
+    auto& edit = identity_edit;
+    bool preview = false;
+    studio::property("Seed");
+    ImGui::SetNextItemWidth(std::max(64.f, ImGui::GetContentRegionAvail().x - 102.f));
+    if (ImGui::InputInt("##gnm-seed", &edit.seed, 0, 0)) {
+        edit.seed = std::max(0, edit.seed);
+        if (edit.blend == 0.f) edit.blend = 1.f;
+    }
+    preview |= ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::SameLine();
+    if (ImGui::Button("New seed", {-1,0})) {
+        edit.seed = static_cast<int>((std::uint32_t(edit.seed)*1664525u + 1013904223u) & 0x7fffffffu);
+        if (edit.blend == 0.f) edit.blend = 1.f;
+        preview = true;
+    }
+    preview |= studio::parameter("Seed blend", &edit.blend, 0.f, 1.f).finished;
+    if (ImGui::SmallButton("Original shape")) { edit = {}; preview = true; }
+    ImGui::SameLine();
+    ImGui::TextDisabled("0 = original, 1 = seed");
+    if (ImGui::TreeNode("GNM coefficients (253)")) {
+        ImGui::TextDisabled("Offsets from the blended shape");
+        constexpr int starts[]{0,170,173,253};
+        constexpr const char* names[]{"head", "eyes", "teeth"};
+        ImGui::SetNextItemWidth(105.f);
+        if (ImGui::Combo("##group", &identity_group, "Head\0Eyes\0Teeth\0")) identity_page = 0;
+        const int begin = starts[identity_group], count = starts[identity_group+1] - begin;
+        const int pages = (count+5)/6;
+        if (pages > 1) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(-1.f);
+            int page_number = identity_page+1;
+            if (ImGui::SliderInt("##page", &page_number, 1, pages, "Page %d", ImGuiSliderFlags_AlwaysClamp))
+                identity_page = page_number-1;
+        }
+        for (int i = identity_page*6; i < std::min(count,identity_page*6+6); ++i) {
+            char label[24]{};
+            std::snprintf(label, sizeof(label), "%s_%03d", names[identity_group], i);
+            preview |= studio::parameter(label, &edit.adjustments[begin+i], -3.f, 3.f).finished;
+        }
+        if (ImGui::SmallButton("Clear offsets")) { edit.adjustments = {}; preview = true; }
+        ImGui::TreePop();
+    }
+    ImGui::EndDisabled();
+    if (preview && !process && gnm_ready &&
+        !edit_identity(s, {{"seed",edit.seed},{"blend",edit.blend},{"adjustments",edit.adjustments}}))
+        edit = applied_identity;
+}
+
+void StudioMotion::face_panel(CharacterStudioShell& s) {
+    ImGui::BeginDisabled(process != nullptr);
+    const bool installed = gnm_ready && glr_ready && gmr_ready;
+    if (studio::section("Google face models   /   v4", !installed)) {
+        const auto status = [](bool ready, const char* label) {
+            ImGui::TextColored(ready ? studio::blue : studio::muted, "%-9s", ready ? "Installed" : "Missing");
+            ImGui::SameLine();
+            ImGui::TextUnformatted(label);
+        };
+        status(gnm_ready, "GNM Head + OpenXR   /   Shape");
+        status(gmr_ready, "GMR   /   Photo");
+        status(glr_ready, "GLR Small + YuNet   /   Tracking");
+        if (studio::action(installed ? "Verify models" : "Install all models   /   1.99 GB"))
+            start(s, {{"action","face_setup"}});
+        ImGui::TextDisabled("Local processing   /   No account needed");
+    }
+    if (studio::section(s.imported_ ? "Replace head" : "Create head")) {
+        if (s.imported_) {
+            if (ImGui::Button("Use saved GNM head...", {-1,0})) {
+                auto p = pick(s.window_.handle, L"Studio GNM head\0head.naneasset.json\0",
+                              s.project_directory_ / "characters/heads");
+                if (!p.empty()) start(s, {{"action","face_head"},{"source",utf8(p)}});
+            }
+            if (!s.package_.gnm_head.empty()) {
+                if (ImGui::Button("Restore original head", {-1,0})) {
+                    try { restore_import(s); }
+                    catch (const std::exception& e) { last_error = e.what(); }
+                }
+                if (!pending_import(s) && !s.package_.gnm_head.empty()) {
+                    if (ImGui::SmallButton("Copy game model path"))
+                        ImGui::SetClipboardText(utf8(game_model(s)).c_str());
+                }
+            }
+            ImGui::TextWrapped("Save updates the game model at its existing path and keeps the original rig. Reopen it here to edit GNM and animate the face.");
+        }
+        ImGui::BeginDisabled(!gnm_ready);
+        if (ImGui::Button("New GNM head"))
+            start(s, {{"action","face_head"}});
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!gnm_ready || !glr_ready || !gmr_ready);
+        if (ImGui::Button("From photo or video frame...", {-1,0})) {
+            auto p = pick(s.window_.handle,
+                L"Portrait or video\0*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.mp4;*.mov;*.m4v;*.avi;*.mkv;*.webm\0",
+                s.project_directory_);
+            if (!p.empty()) start(s, {{"action","face_head"},{"source",utf8(p)},{"photo_color",photo_color},
+                                      {"neutral_seconds",neutral_seconds}});
+        }
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Use photo colors", &photo_color);
+        ImGui::TextWrapped("Use one frontal face. For video, set Neutral at below to choose the frame.");
+    }
+    if (studio::section("Facial animation from video")) {
+        if (!face_supported(s)) {
+            ImGui::TextWrapped("Replace the head with GNM to enable facial animation.");
+        } else {
+            ImGui::TextDisabled("%s", s.active_skeleton().find_bone_index("morph:jaw_drop") >= 0 ?
+                "GNM   /   OpenXR expressions and gaze" : "Studio   /   Simplified facial bones");
+            studio::property("Take");
+            ImGui::InputText("##face-take",face_title.data(),face_title.size());
+            studio::property("Neutral at");
+            ImGui::DragFloat("##neutral", &neutral_seconds, .03f, 0.f, 600.f, "%.2f s",ImGuiSliderFlags_AlwaysClamp);
+            studio::parameter("Intensity",&face_gain,.25f,2.f);
+            if (studio::action("Import video & play...",gnm_ready && glr_ready && face_title[0])) {
+                const auto video = pick(s.window_.handle,L"Video\0*.mp4;*.mov;*.m4v;*.avi;*.mkv;*.webm\0",s.project_directory_);
+                if (!video.empty()) start(s, {{"action","face_video"},{"name",face_title.data()},
+                    {"source",utf8(video)},{"gain",face_gain},{"neutral_seconds",neutral_seconds}});
+            }
+            ImGui::TextWrapped("Zero uses the first clear face. Import saves a separate take without video or audio.");
+        }
+    }
+    ImGui::EndDisabled();
+}
+
+void StudioMotion::detect() {
+    native = backend == 2 || (!backend && gpu >= 0);
+    if (!native || (version == 2 && model)) version = 0;
+    const std::string tag = model ? "seed" : "rp";
+    model_key = (native ? "nvidia_" : "cpp_") + tag + "_" + versions[version];
+    const auto default_path = native ? local() / "nvidia-e1c219c9/models" /
+        (std::string("Kimodo-SOMA-") + (model ? "SEED-" : "RP-") + versions[version]) :
+        cpp_weights() / ("kimodo-soma-" + tag + "-v1.1-f32.gguf");
+    assign(model_path, field(config, model_key.c_str(), utf8(default_path)));
+    check_model();
+}
+
+void StudioMotion::check_model() {
+    // Read the live field, including a path pasted since the last Detect.
+    // Only check on user actions. The render loop uses the cached status for display.
+    model_error.clear();
+    ready=false;
+    if (native && gpu<0) {
+        model_error="No compatible CUDA GPU. Choose Auto or kimodo.cpp.";
+        return;
+    }
+    std::string_view text(model_path.data());
+    const auto first_char=text.find_first_not_of(" \t\r\n\"");
+    if (first_char==std::string_view::npos) {
+        model_error="Select a model with Browse or click Download.";
+        return;
+    }
+    text=text.substr(first_char,text.find_last_not_of(" \t\r\n\"")-first_char+1);
+    auto selected=path(text).lexically_normal();
+    if (native && selected.filename()=="config.yaml") selected=selected.parent_path();
+    if (!native) {
+        std::error_code ec;
+        if (fs::is_directory(selected,ec))
+            selected/=model ? "kimodo-soma-seed-v1.1-f32.gguf" : "kimodo-soma-rp-v1.1-f32.gguf";
+    }
+    assign(model_path,utf8(selected));
+    const auto require=[&](const Path& p) {
+        if (file(p)) return true;
+        model_error="Missing or unreadable file: "+utf8(p)+". Use Browse or Download.";
+        return false;
+    };
+    if (native) {
+        ready=require(selected / "config.yaml") && require(local() / "nvidia-e1c219c9/venv/Scripts/python.exe");
+        return;
+    }
+    if (!require(selected)) return;
+    const auto weights=file(selected.parent_path()/"Llama-3-Kimodo-Q8_0.gguf") ?
+        selected.parent_path() : cpp_weights();
+    if (!require(weights/"Llama-3-Kimodo-Q8_0.gguf") || !require(weights/"tokenizer.gguf")) return;
+    ready=file(home()/"kimodo.dll") || file(executable_directory().value()/"character_studio/motion/cpp/kimodo.dll");
+    if (!ready) model_error="Missing kimodo.dll. Restore the Studio runtime or set KIMODO_HOME.";
+}
+
+const char* StudioMotion::generation_hint() const noexcept {
+    if (process) return "Waiting for the current task. Use Cancel to stop it.";
+    if (!supported) return "Choose a SOMA or Studio character to generate motion.";
+    if (std::string_view(prompt.data()).find_first_not_of(" \t\r\n")==std::string_view::npos)
+        return "Enter a motion prompt above.";
+    if (std::string_view(title.data()).find_first_not_of(" \t\r\n")==std::string_view::npos)
+        return "Enter a name for the new take.";
+    return nullptr;
+}
+void StudioMotion::remember() {
+    config["enabled"] = enabled;
+    config["backend"] = backend == 2 ? "nvidia" : backend == 1 ? "cpp" : "auto";
+    config["model"] = model ? "seed" : "rp";
+    config["version"] = versions[version];
+    config[model_key] = model_path.data();
+    try {
+        const auto target = preferences();
+        fs::create_directories(target.parent_path());
+        const auto staging = target.parent_path() / (std::to_string(GetCurrentProcessId()) + ".tmp");
+        write(staging, config);
+        fs::rename(staging, target);
+    } catch (const std::exception& e) { last_error = e.what(); }
+}
+StudioMotion::Json StudioMotion::generation(std::string action) const {
+    return {{"action", action}, {"name", title.data()}, {"model", model ? "seed" : "rp"},
+        {"backend", native ? "nvidia" : "cpp"}, {"gpu", gpu}, {"model_path", model_path.data()},
+        {"version", versions[version]}, {"prompt", prompt.data()}, {"frames",frames}, {"steps",steps}, {"seed",seed}};
+}
+
+void StudioMotion::scan(CharacterStudioShell& s) {
+    const auto& root = s.project_directory_;
+    const auto assets = root / "assets";
+    project = field(read(root / "project.naneproject.json"), "name", utf8(root.filename()));
+    const auto manifest = read(root / "art/characters/studio.json");
+    sources = manifest.contains("sources") && manifest["sources"].is_object() ? manifest["sources"] : Json::object();
+    preferred = assets / path(field(manifest, "preferred"));
+    std::error_code ec;
+    fs::recursive_directory_iterator it(assets, fs::directory_options::skip_permission_denied, ec);
+    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        auto p = it->path();
+        if (it->is_directory(ec)) {
+            if (p.filename() == "_studio_versions" || (GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                it.disable_recursion_pending();
+            continue;
+        }
+        if (!ImportedCharacter::accepts(p) || it->is_symlink(ec)) continue;
+        const auto stem = p.stem().stem();
+        const auto name = utf8(stem);
+        const auto lod = name.rfind("_lod");
+        if (lod != std::string::npos && lod+4 < name.size() && name.find_first_not_of("0123456789", lod+4) == std::string::npos) continue;
+        const auto meta = read(p);
+        const auto skin = path(field(meta, "skeleton"));
+        if (skin.empty() || !inside(assets, p.parent_path()/skin)) continue;
+        const auto recipe = p.parent_path() / "source" / (stem.wstring() + L".nanechar.json");
+        if (file(recipe) && file(root / "characters" / recipe.filename())) continue;
+        if (!humanoid(p.parent_path()/skin) && !file(recipe) && p.parent_path().parent_path() != assets / "characters") continue;
+        const auto profile = read(p.parent_path() / (stem.wstring() + L".studio.json"));
+        s.project_characters_.push_back({p, field(profile, "name", name)});
+    }
+    std::ranges::sort(s.project_characters_, [&](const auto& a, const auto& b) {
+        if ((a.path == preferred) != (b.path == preferred)) return a.path == preferred;
+        return a.label < b.label;
+    });
+    shared.clear();
+    if (auto keys = manifest.find("key_arrays"); keys != manifest.end() && keys->is_array()) {
+        for (auto j : *keys) {
+            auto key = field(j, "key");
+            auto src = root / path(field(j, "source"));
+            if (key.empty() || !inside(root, src) || !file(src)) continue;
+            j["source"] = utf8(src);
+            j["action"] = "keys";
+            j["name"] = "Game / " + key;
+            shared.push_back({j["name"],j});
+        }
+    }
+    const auto library = [&](const Path& folder, const std::string& group) {
+        if (!inside(root,folder)) return;
+        const auto data = read(folder / "takes.json");
+        const auto& jobs = data.contains("takes") && data["takes"].is_object() ? data["takes"] : data;
+        const auto state = read(folder / "status.json");
+        const auto comparison = state.find("comparison_only");
+        if (!jobs.is_object()) return;
+        for (const auto& [name,settings] : jobs.items()) {
+            const auto src = folder / path(name + ".npz");
+            if (!settings.is_object() || !inside(folder,src) || !file(src)) continue;
+            const bool alternate = comparison != state.end() && comparison->is_array() &&
+                std::find(comparison->begin(),comparison->end(),name) != comparison->end();
+            const auto label = (alternate ? "Compare" : group) + " / " + name;
+            auto options = settings;
+            const auto model_name=lower(field(options,"model"));
+            if (model_name.starts_with("kimodo-soma-"))
+                options["model"] = model_name.contains("seed") ? "seed" : "rp";
+            shared.push_back({label, {{"source",utf8(src)}, {"action","npz"}, {"name",label}, {"settings",options}}});
+        }
+    };
+    library(root / path(field(manifest,"takes","art/characters/performance")), "SOMA");
+    if (manifest.contains("libraries") && manifest["libraries"].is_object())
+        for (const auto& [group,dir] : manifest["libraries"].items())
+            if (dir.is_string()) library(root/path(dir.get<std::string>()),group);
+    reference_scenes.clear();
+    if (manifest.contains("cascadeur") && manifest["cascadeur"].is_array()) {
+        for (const auto& item : manifest["cascadeur"]) if (item.is_string()) {
+            const auto p=root/path(item.get<std::string>());
+            if (p.extension()==".casc" && inside(root,p) && file(p)) reference_scenes.push_back(p);
+        }
+    }
+}
+
+void StudioMotion::attach(CharacterStudioShell& s) {
+    current.clear();
+    takes.clear();
+    removed.clear();
+    last_export.clear();
+    exchanges.clear();
+    rigs.clear();
+    const auto& root = s.project_directory_;
+    const auto base = s.imported_ ? root / "assets" : root / "characters";
+    const auto rel = s.character_path_.lexically_relative(base);
+    directory.clear();
+    source = Json::object();
+    profile_path.clear();
+    if (s.imported_ && inside(base,s.character_path_)) {
+        profile_path = s.character_path_.parent_path() / (s.character_path_.stem().stem().wstring()+L".studio.json");
+        auto link = sources.find(utf8(rel));
+        if (link != sources.end() && link->is_object()) source = *link;
+        const auto data = read(s.character_path_.parent_path() / "source.json");
+        if (data.is_object() && field(data,"skeleton")=="SOMA-30") source.update(data);
+        auto overrides = read(profile_path);
+        if (overrides.is_object()) source.update(overrides);
+    }
+    if (!rel.empty() && *rel.begin() != "..") {
+        directory = root / "characters/motion" / (s.imported_ ? "models" : "packages") / rel.parent_path() / rel.stem().stem();
+    }
+    if (s.imported_) {
+        s.package_.identity.display_name=field(source,"name",s.package_.identity.display_name);
+        if (!pending_import(s)) bind_imported_head(s, s.imported_->root/path(s.imported_->model));
+    }
+    assign(display_name,s.package_.identity.display_name);
+    std::error_code ec;
+    if (!directory.empty() && inside(root,directory)) {
+        try { removed = removed_clips(directory); }
+        catch (const std::exception& e) { last_error = e.what(); }
+        auto newest=fs::file_time_type::min();
+        for (fs::directory_iterator it(directory,ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const auto& p = it->path();
+            if (!inside(directory,p)) continue;
+            if (file(p / "edit.fbx") && inside(directory,p/"edit.fbx")) {
+                exchanges.push_back(p / "edit.fbx");
+                std::error_code error;
+                const auto modified=fs::last_write_time(exchanges.back(),error);
+                if (last_export.empty() || (!error && modified>newest)) {
+                    last_export=exchanges.back();
+                    newest=modified;
+                }
+            }
+            if (file(p / "take.naneanim")) {
+                const auto label = "Saved / " + utf8(p.filename());
+                takes.push_back({label, {{"action","file"},{"name",label},{"source",utf8(p / "take.naneanim")},
+                                        {"settings",read(p / "settings.json")}}});
+            }
+        }
+    }
+    std::ranges::sort(takes, {}, &Take::label);
+    std::ranges::sort(exchanges);
+    const auto& bones = s.active_skeleton().bones;
+    const bool soma = bones.size()>=30 && bones.front().name=="Hips" && bones[29].name=="RightToeBase";
+    const bool legacy = bones.size()==15 && bones.front().name=="hips" && bones.back().name=="R_foot";
+    supported = soma || legacy || !s.imported_;
+    if (supported) takes.insert(takes.end(),shared.begin(),shared.end());
+    sync_selection(s);
+}
+
+namespace {
+Json bones_json(const CookedSkeletonAsset& skeleton) {
+    Json bones = Json::array();
+    for (const auto& b : skeleton.bones) {
+        const auto t = b.local_bind_translation;
+        const auto m = glm::transpose(glm::inverse(b.inverse_bind_matrix));
+        Json rows = Json::array();
+        for (int i=0; i<4; ++i) rows.push_back({m[i].x,m[i].y,m[i].z,m[i].w});
+        bones.push_back({{"name",b.name},{"parent",b.parent_index},{"offset",{t.x,t.y,t.z}},{"bind",rows}});
+    }
+    return bones;
+}
+void export_pose(const Path& dir, const Path& asset, const CookedSkeletonAsset& skeleton,
+                 const AnimationClip* clip, Json& request) {
+    const auto meta = read(asset);
+    for (const auto key : {"mesh","skeleton"}) {
+        auto src = asset.parent_path() / path(field(meta,key));
+        if (!file(src)) throw std::runtime_error("Missing mesh or skin in " + utf8(asset));
+        fs::copy_file(src, dir / (std::string(key) == "mesh" ? "mesh.nanemesh" : "mesh.naneskin"));
+    }
+    const int rate = clip ? static_cast<int>(std::clamp(std::round(clip->ticks_per_second),30.f,120.f)) : 30;
+    request["fps"] = rate;
+    request["loop"] = !clip || clip->looping;
+    const float length = clip ? clip->duration_seconds : 0.f;
+    if (!std::isfinite(length) || length > 300.f) throw std::runtime_error("Export up to 300 seconds at once.");
+    const int samples = std::max(2,1+static_cast<int>(std::round(length*float(rate))));
+    if (samples>18000 || skeleton.bones.size()*static_cast<std::size_t>(samples)>1500000)
+        throw std::runtime_error("Trim the clip before exporting this skeleton.");
+    std::ofstream stream(dir/"poses.bin", std::ios::binary);
+    SkeletonPose pose;
+    for (int i=0; i<samples; ++i) {
+        if (clip) sample_animation_clip(skeleton,*clip, length*float(i)/float(samples-1),false,pose);
+        else set_bind_pose(skeleton,pose);
+        compute_skinning_matrices(skeleton,pose);
+        stream.write(reinterpret_cast<const char*>(pose.skin_matrices.data()),
+                     std::streamsize(pose.active_skin_matrices().size_bytes()));
+    }
+    stream.close();
+    if (!stream) throw std::runtime_error("Cannot write exchange poses.");
+}
+AnimationClip load_take(const Path& src, const CookedSkeletonAsset& skeleton) {
+    AnimationClip clip;
+    std::string error;
+    if (!load_cooked_anim_file(src,clip,error)) throw std::runtime_error(error);
+    if (clip.tracks.empty() || clip.duration_seconds <= 0 || clip.duration_seconds > 600)
+        throw std::runtime_error("Expected a nonempty animation up to 600 seconds.");
+    for (auto& t : clip.tracks) {
+        t.bone_index = skeleton.find_bone_index(t.bone_name);
+        if (t.bone_index < 0) throw std::runtime_error("Different skeleton. Missing joint " + t.bone_name);
+    }
+    return clip;
+}
+
+// Interpolate the two cut points in weight space. A Studio jaw rotation is a
+// lossy playback approximation and must never replace the captured channels.
+AnimationClip trim_face(const AnimationClip& source, float first, float last, float speed, bool loop) {
+    AnimationClip clip;
+    clip.duration_seconds = (last - first) / speed;
+    clip.ticks_per_second = source.ticks_per_second * speed;
+    clip.looping = loop;
+    clip.tracks.reserve(source.tracks.size());
+    for (const auto& track : source.tracks) {
+        const auto& keys = track.translations;
+        const auto sample = [&](float t) {
+            const auto it = std::lower_bound(keys.begin(), keys.end(), t,
+                [](const auto& key, float time) { return key.time < time; });
+            if (it == keys.begin()) return keys.front().value;
+            if (it == keys.end()) return keys.back().value;
+            const auto& prev = *(it - 1);
+            return glm::mix(prev.value, it->value, (t - prev.time) / (it->time - prev.time));
+        };
+        auto& dst = clip.tracks.emplace_back();
+        dst.bone_index = -1;
+        dst.bone_name = track.bone_name;
+        dst.translations.reserve(keys.size() + 2);
+        dst.translations.push_back({0.F, sample(first)});
+        for (const auto& k : keys) {
+            const float t = (k.time - first) / speed;
+            if (t > dst.translations.back().time && t < clip.duration_seconds)
+                dst.translations.push_back({t, k.value});
+        }
+        dst.translations.push_back({clip.duration_seconds, sample(last)});
+    }
+    return clip;
+}
+}
+
+bool StudioMotion::start(CharacterStudioShell& s, Json request) {
+    if (process) return false;
+    last_error.clear();
+    try {
+        const auto action = field(request,"action");
+        const bool face = action.starts_with("face_");
+        if (face) {
+            page = StudioPanel::face;
+            if (action == "face_head" || action == "face_identity") {
+                if (s.imported_) {
+                    if (profile_path.empty()) throw std::runtime_error("Open a skinned character in the project's assets folder.");
+                    if (graft_base.empty() || !file(graft_base))
+                        throw std::runtime_error("The original body is missing. Reopen the source model.");
+                    request["body"] = utf8(graft_base);
+                    const auto input = path(field(request,"source"));
+                    if (ImportedCharacter::accepts(input)) {
+                        if (!studio_head(input)) throw std::runtime_error("Select a Studio GNM head.naneasset.json.");
+                        request["link"] = utf8(input);
+                    }
+                }
+                if (action == "face_identity" && !s.package_.gnm_head.empty()) {
+                    if (!studio_head(s.package_.gnm_head)) throw std::runtime_error("Expected a Studio GNM portrait.");
+                    request["previous"] = utf8(s.package_.gnm_head);
+                }
+                const auto rgb = [](glm::vec3 v) { return Json::array({v.r,v.g,v.b}); };
+                request["skin"] = rgb(s.package_.body.skin_color);
+                request["eyes"] = rgb(s.package_.body.face.eye_color);
+                request["hair"] = rgb(s.package_.wardrobe.hair_color);
+                request["revision"] = s.package_revision_;
+            } else if (action == "face_video") {
+                if (!face_supported(s)) throw std::runtime_error("Choose a Studio package or a GNM OpenXR model.");
+                if (field(request,"name").find_first_not_of(" \r\n\t") == std::string::npos)
+                    throw std::runtime_error("Enter a name for the face take.");
+            }
+        }
+        if (action == "install" || action == "generate") {
+            if (!enabled) throw std::runtime_error("Enable Kimodo first.");
+            if (action=="generate" && !supported) throw std::runtime_error("Choose a SOMA or Studio character first.");
+            if (native && gpu < 0) throw std::runtime_error("Choose Auto or kimodo.cpp for this GPU.");
+            if (!native) request["weights_dir"]=utf8(cpp_weights());
+            if (action == "generate") {
+                check_model();
+                if (!ready) throw std::runtime_error(model_error);
+                request["model_path"]=model_path.data();
+            }
+        }
+        if (action != "install" && action != "face_setup" && action != "blend" && action != "keys" && action != "npz" && directory.empty())
+            throw std::runtime_error("Open a character in this project before saving a take.");
+        std::string error;
+        if (!s.motion_dir_.create("nane_motion", error)) throw std::runtime_error(error);
+        const auto& dir = s.motion_dir_.dir;
+        if (!face && action != "install" && action != "blend") request["bones"] = bones_json(s.active_skeleton());
+        if (action == "export") {
+            const auto& clips = s.preview_clips_;
+            const auto it = std::ranges::find(clips,s.preview_clip(),&AnimationClip::name);
+            const auto asset = s.imported_ ? s.imported_->root/path(s.imported_->model) :
+                s.preview_temp_dir_.dir/"assets"/path(s.preview_model_rel_);
+            export_pose(dir,asset,s.active_skeleton(),it == clips.end() ? nullptr : &*it,request);
+        }
+        if (action == "blend") {
+            blend = path(field(request,"source"));
+            refreshing = request.contains("update") && request["update"] == true;
+            if (refreshing) request["bones"]=bones_json(s.active_skeleton());
+            rigs.clear();
+        }
+        write(dir/"request.json",request);
+        auto next = std::make_unique<Process>();
+        next->generation = action == "generate";
+        next->head = action == "face_identity" || action == "face_head";
+        next->request = std::move(request);
+        next->character = s.character_path_;
+        next->run(dir);
+        next->started = std::chrono::steady_clock::now();
+        process = std::move(next);
+        notice = building_head() ? "Building GNM head..." :
+            generating() ? "Starting Kimodo..." : "Starting " + action + "...";
+        return true;
+    } catch (const std::exception& e) {
+        last_error = e.what();
+        s.set_status(last_error,EditorTone::danger);
+        s.motion_dir_.reset();
+        return false;
+    }
+}
+
+void StudioMotion::select(CharacterStudioShell& s, const Take& take) {
+    const auto action = field(take.job,"action");
+    last_error.clear();
+    if (action == "keys" || action == "npz") { start(s,take.job); return; }
+    try {
+        AnimationClip clip;
+        if (action == "embedded") {
+            const auto it = std::ranges::find(s.preview_clips_,take.label,&AnimationClip::name);
+            if (it == s.preview_clips_.end()) return;
+            clip = *it;
+        } else if (take.job.contains("settings") && field(take.job.at("settings"),"action") == "face_video") {
+            std::string error;
+            if (!read_face_take(path(field(take.job,"source")), clip, error))
+                throw std::runtime_error(error);
+            s.preview_facial_ = {};
+        } else clip = load_take(path(field(take.job,"source")),s.active_skeleton());
+        original = std::move(clip);
+        current = take.label;
+        info = take.job.contains("settings") ? take.job.at("settings") : Json::object();
+        if (!info.is_object()) info = Json::object();
+        first = 0;
+        last = original.duration_seconds;
+        speed = 1;
+        loop = original.looping;
+        in_place = field(info,"action")=="generate" ||
+            (action != "embedded" && !current.starts_with("Game / ") && !current.starts_with("Saved / "));
+        assign(title,utf8(path(current).filename()) + "_edit");
+        update_preview(s);
+        s.preview_paused_ = false;
+        page = StudioPanel::animations;
+    } catch (const std::exception& e) { last_error = e.what(); }
+}
+
+void StudioMotion::update_preview(CharacterStudioShell& s) {
+    if (original.tracks.empty()) return;
+    auto& clips = s.preview_clips_;
+    if (!clips.empty() && clips.back().name.starts_with("Preview / ")) clips.pop_back();
+    const auto& skeleton = s.active_skeleton();
+    if (field(info,"action") == "face_video") {
+        auto clip = trim_face(original, first, last, speed, loop);
+        if (!bind_face_take(skeleton, clip, last_error)) {
+            current.clear();
+            sync_selection(s);
+            return;
+        }
+        clip.name = "Preview / " + current;
+        clips.push_back(std::move(clip));
+        s.set_preview_clip(clips.back().name);
+        s.set_preview_time(0.f);
+        s.preview_matching_ = false;
+        s.bind_pose_override_ = false;
+        return;
+    }
+    // A change in detail tier or hair can move the morph block in the rig.
+    for (auto& track : original.tracks)
+        track.bone_index = skeleton.find_bone_index(track.bone_name);
+    auto& clip = clips.emplace_back();
+    clip.name = "Preview / " + current;
+    clip.ticks_per_second = std::clamp(original.ticks_per_second,1.f,240.f) * speed;
+    clip.duration_seconds = (last-first)/speed;
+    clip.looping = loop;
+    for (auto event : original.events) if (event.time_seconds>=first && event.time_seconds<=last) {
+        event.time_seconds = (event.time_seconds-first)/speed;
+        clip.events.push_back(std::move(event));
+    }
+    // Keep all authored keys. Only sample the two boundaries of a trimmed interval.
+    SkeletonPose a,b;
+    sample_animation_clip(skeleton,original,first,false,a);
+    sample_animation_clip(skeleton,original,last,false,b);
+    for (const auto& track : original.tracks) {
+        if (track.bone_index < 0 || std::size_t(track.bone_index) >= skeleton.bones.size()) continue;
+        const auto idx = std::size_t(track.bone_index);
+        auto& t = clip.tracks.emplace_back();
+        t.bone_index = track.bone_index;
+        t.bone_name = track.bone_name;
+        const auto trim = [&](const auto& source, auto& target, const auto& begin, const auto& end) {
+            if (source.empty()) return;
+            target.reserve(source.size()+2);
+            target.push_back({0.f,begin});
+            for (const auto& k : source) if (k.time>first && k.time<last)
+                target.push_back({(k.time-first)/speed,k.value});
+            target.push_back({clip.duration_seconds,end});
+        };
+        trim(track.translations,t.translations,a.local[idx].translation,b.local[idx].translation);
+        trim(track.rotations,t.rotations,a.local[idx].rotation,b.local[idx].rotation);
+        trim(track.scales,t.scales,a.local[idx].scale,b.local[idx].scale);
+        if (in_place && !t.bone_name.starts_with("morph:") &&
+            (t.bone_name=="Hips" || t.bone_name=="Pelvis" || skeleton.bones[idx].parent_index<0))
+            for (auto& k : t.translations) {
+                k.value.x = skeleton.bones[idx].local_bind_translation.x;
+                k.value.z = skeleton.bones[idx].local_bind_translation.z;
+            }
+    }
+    s.set_preview_clip(clip.name);
+    s.set_preview_time(0.f);
+    s.preview_matching_ = false;
+    s.bind_pose_override_ = false;
+}
+
+void StudioMotion::save_copy(CharacterStudioShell& s) {
+    try {
+        if (original.tracks.empty() || directory.empty() || title[0] == 0)
+            throw std::runtime_error("Select a clip and enter a name.");
+        AnimationClip clip;
+        if (field(info,"action") == "face_video") {
+            if ((last-first)/speed > 600.F)
+                throw std::runtime_error("Trim the face take to 10 minutes or less.");
+            clip = trim_face(original, first, last, speed, loop);
+        } else {
+            update_preview(s);
+            clip = s.preview_clips_.back();
+        }
+        clip.name = title.data();
+        const auto folder = unique_folder(s.project_directory_,directory,clip.name);
+        std::string error;
+        auto settings = info;
+        settings.update({{"source_clip",current},{"name",clip.name},{"first",first},{"last",last},
+                         {"speed",speed},{"loop",loop},{"in_place",in_place}});
+        write(folder/"settings.json",settings);
+        if (!write_cooked_anim_file(folder/"take.naneanim",clip,error)) throw std::runtime_error(error);
+        const auto label = "Saved / " + utf8(folder.filename());
+        takes.insert(takes.begin(),Take{label,{{"action","file"},{"source",utf8(folder/"take.naneanim")},{"settings",settings}}});
+        select(s,takes.front());
+        notice = "Saved " + label;
+    } catch (const std::exception& e) { last_error = e.what(); }
+}
+
+void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
+    if (!process || std::chrono::steady_clock::now() < process->next_poll) return;
+    process->next_poll = std::chrono::steady_clock::now()+std::chrono::milliseconds(175);
+    const auto& dir = s.motion_dir_.dir;
+    if (WaitForSingleObject(process->child.get(),0) == WAIT_TIMEOUT) {
+        std::ifstream progress(dir/"progress.txt");
+        std::string line;
+        if (std::getline(progress,line) && line.size()<512) notice = line;
+        return;
+    }
+    auto request = std::move(process->request);
+    const bool same = process->character == s.character_path_;
+    stop();
+    auto workspace = std::move(s.motion_dir_);
+    const auto& work = workspace.dir;
+    try {
+        if (!file(work / "result.json")) throw std::runtime_error("Worker exited without output. Check Studio runtime files.");
+        const auto result = read(work / "result.json");
+        if (result.contains("error")) throw std::runtime_error(field(result,"error"));
+        request.erase("bones");
+        request.erase("weights_dir");
+        const auto action = field(request,"action");
+        last_error.clear();
+        notice.clear();
+        if (action == "face_setup") {
+            check_face_models();
+            if (!(gnm_ready && glr_ready && gmr_ready)) throw std::runtime_error("Incomplete face model installation.");
+            notice = "GNM, GLR Small and GMR verified";
+        } else if (action == "face_head" || action == "face_identity") {
+            if (!same || request.at("revision") != s.package_revision_ || request.contains("body") != s.imported_.has_value())
+                throw std::runtime_error("The character changed during fitting. Your edits were kept.");
+            if (s.imported_) {
+                preview_import(s, work/"graft/studio.naneasset.json");
+                imported_head_dirty = true;
+                s.mark_package_dirty();
+            } else install_head(s, work/"portrait", action == "face_identity");
+            s.gnm_edit_dir_ = std::move(workspace);
+            notice = "GNM head updated. Save the character to keep it.";
+        } else if (action == "install") {
+            config[model_key] = field(result,"model_path");
+            detect();
+            remember();
+            notice = "Model verified";
+        } else if (action == "blend") {
+            if (file(work/"rigs.json")) {
+                rigs = read(work/"rigs.json").get<std::vector<std::string>>();
+                notice = "Select the armature to import";
+                return;
+            }
+            const auto label = field(request,"rig").empty() ? utf8(blend.stem()) : field(request,"rig");
+            if (refreshing) {
+                if (!same || s.package_dirty_) throw std::runtime_error("Reopen the model before updating.");
+                const auto folder = unique_folder(s.project_directory_,
+                    s.character_path_.parent_path()/"_studio_versions"/s.character_path_.stem().stem(),"revision");
+                for (const auto& f : fs::directory_iterator(work/"model"))
+                    if (f.is_regular_file()) fs::copy_file(f.path(),folder/f.path().filename());
+                auto profile = source;
+                if (!profile["history"].is_array()) profile["history"]=Json::array();
+                profile["history"].push_back(field(profile,"active"));
+                profile["rig"]=field(read(folder/"source.json"),"rig");
+                activate(s,tool,folder/"body.naneasset.json",profile);
+                return;
+            }
+            const auto out = unique_folder(s.project_directory_,s.project_directory_/"assets/characters",label);
+            const auto dest = out/(out.filename().wstring()+L".naneasset.json");
+            if (inside(s.project_directory_,blend)) {
+                auto link=read(work/"model/source.json");
+                link["blend"]=utf8(blend.lexically_relative(s.project_directory_));
+                write(work/"model/source.json",link);
+            }
+            for (const auto& f : fs::directory_iterator(work/"model")) {
+                if (f.is_regular_file() && f.path().filename() != "body.naneasset.json")
+                    fs::copy_file(f.path(),out/f.path().filename());
+            }
+            fs::copy_file(work/"model/body.naneasset.json",dest);
+            s.refresh_project_characters();
+            s.request_open(dest,tool);
+            page = StudioPanel::animations;
+            notice = "Imported " + label + " / SOMA-30";
+        } else if (!same) {
+            throw std::runtime_error("The character changed. Select the take again.");
+        } else if (action == "export") {
+            const auto out = unique_folder(s.project_directory_,directory,"cascadeur_"+field(request,"name"));
+            fs::copy_file(work/"edit.fbx",out/"edit.fbx");
+            fs::copy_file(work/"edit.blend",out/"edit.blend");
+            fs::copy_file(work/"rest.json",out/"rest.json");
+            write(out/"settings.json",request);
+            last_export = out/"edit.fbx";
+            exchanges.push_back(last_export);
+            notice = "Saved " + utf8(last_export.lexically_relative(s.project_directory_));
+            if (request["open"] == true) {
+                start(s,{{"action","open_scene"},{"source",utf8(last_export)}});
+                return;
+            }
+        } else if (action == "open_scene") {
+            notice = "Opened " + field(result,"scene");
+        } else {
+            const auto take_file = work/"take.naneanim";
+            auto name = field(request,"name");
+            if (action == "generate" || action == "return" || action == "pull" || action == "face_video") {
+                if (action == "face_video") {
+                    AnimationClip checked;
+                    std::string error;
+                    if (!read_face_take(take_file, checked, error) || !bind_face_take(s.active_skeleton(), checked, error))
+                        throw std::runtime_error(error);
+                    request["tracking"] = result;
+                } else static_cast<void>(load_take(take_file,s.active_skeleton()));
+                const auto out = unique_folder(s.project_directory_,directory,name);
+                if (file(work/"source.npz")) fs::copy_file(work/"source.npz",out/"source.npz");
+                if (action == "return") fs::copy_file(path(field(request,"source")),out/"edited.fbx");
+                if (action == "pull") fs::copy_file(work/"edited.fbx",out/"edited.fbx");
+                request.erase("model_path");
+                request.erase("source");
+                write(out/"settings.json",request);
+                fs::copy_file(take_file,out/"take.naneanim");
+                const auto label = "Saved / " + utf8(out.filename());
+                takes.insert(takes.begin(),Take{label,{{"action","file"},{"source",utf8(out/"take.naneanim")},{"settings",request}}});
+                select(s,takes.front());
+                if (action == "face_video") {
+                    if (!s.imported_ && s.package_.face_takes.size() < 64)
+                        include_face_take(s, out/"take.naneanim", true);
+                    s.focus_camera_face();
+                    name += "   " + result.at("samples").dump() + " samples, " + result.at("missed").dump() + " missed";
+                }
+            } else {
+                request["action"]="file";
+                request["source"]=utf8(take_file);
+                select(s,{name,request});
+            }
+            notice = "Loaded " + name;
+        }
+        s.set_status(notice,EditorTone::success);
+    } catch (const std::exception& e) {
+        last_error=e.what();
+        notice.clear();
+        s.set_status(last_error,EditorTone::danger);
+    }
+}
+
+namespace {
+void save_profile(const Path& target,const Json& profile) {
+    auto staging = target;
+    staging += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    try {
+        write(staging,profile);
+        fs::rename(staging,target);
+    } catch (...) {
+        std::error_code ec;
+        fs::remove(staging,ec);
+        throw;
+    }
+}
+Path blender_executable() {
+    const auto selected = environment(L"BLENDER_EXE");
+    if (!selected.empty()) return selected;
+    Path latest;
+    for (const auto& entry : fs::directory_iterator(environment(L"ProgramFiles")/"Blender Foundation")) {
+        const auto exe = entry.path()/"blender.exe";
+        if (file(exe) && exe > latest) latest = exe;
+    }
+    if (latest.empty()) throw std::runtime_error("Set BLENDER_EXE to your Blender installation.");
+    return latest;
+}
+}
+
+bool StudioMotion::has_clip(const CharacterStudioShell& s, const std::string& name) const {
+    return !name.empty() && !name.starts_with("Preview / ") &&
+        (std::ranges::find(takes,name,&Take::label) != takes.end() ||
+         std::ranges::find(s.preview_clips_,name,&AnimationClip::name) != s.preview_clips_.end());
+}
+
+void StudioMotion::sync_selection(CharacterStudioShell& s) {
+    // The timeline can be playing an embedded clip while another take is open
+    // for editing. Drop the preview copy only when its editor selection goes.
+    const bool clear = current.empty() || removed.contains(current);
+    if (removed.contains(s.preview_clip()) || (clear && s.preview_clip().starts_with("Preview / "))) {
+        s.set_preview_clip("");
+        s.set_preview_paused(true);
+        s.set_preview_time(0.f);
+        s.motion_player_ = {};
+    }
+    if (!clear) return;
+    auto& clips = s.preview_clips_;
+    if (!clips.empty() && clips.back().name.starts_with("Preview / ")) clips.pop_back();
+    if (!current.empty()) assign(title,"new_take");
+    current.clear();
+    original = {};
+    info = Json::object();
+}
+
+void StudioMotion::set_removed(CharacterStudioShell& s, std::string name, bool remove) {
+    try {
+        if (process) throw std::runtime_error("Wait for the animation job or cancel it.");
+        if (directory.empty() || !inside(s.project_directory_,directory))
+            throw std::runtime_error("Open a character inside the project first.");
+        if (remove && (!has_clip(s,name) || removed.contains(name)))
+            throw std::runtime_error("Clip not found in the list.");
+        if (!remove && !removed.contains(name)) throw std::runtime_error("Clip not found in Removed.");
+        if (!remove && !has_clip(s,name)) throw std::runtime_error("Clip source unavailable. Check the project files and refresh.");
+
+        auto next = removed_clips(directory);
+        if (next != removed) throw std::runtime_error("Clip list changed on disk. Refresh the project first.");
+        if (remove) next.insert(name);
+        else next.erase(name);
+        fs::create_directories(directory);
+        save_profile(directory/"removed_clips.json",next);
+        removed.swap(next);
+
+        if (remove) sync_selection(s);
+        else clip_filter.fill(0);
+        last_error.clear();
+        notice = remove ? "Removed " + name + " from this list" : "Restored " + name;
+        s.set_status(notice,EditorTone::success);
+    } catch (const std::exception& e) {
+        last_error = e.what();
+        s.set_status(last_error,EditorTone::danger);
+    }
+}
+
+bool StudioMotion::pending_import(const CharacterStudioShell& s) const {
+    return s.imported_ && imported_head_dirty;
+}
+
+bool StudioMotion::saves_game_model(const CharacterStudioShell& s) const {
+    return !s.imported_ || pending_import(s) ||
+        (!s.package_.gnm_head.empty() && !profile_path.empty() && !field(source,"active").empty());
+}
+
+StudioMotion::Path StudioMotion::game_model(const CharacterStudioShell& s) const {
+    if (!pending_import(s) && source.contains("original_model")) return s.character_path_;
+    return s.imported_->pose_path.parent_path()/"game.naneasset.json";
+}
+
+void StudioMotion::bind_imported_head(CharacterStudioShell& s, const Path& asset) {
+    s.package_.gnm_head.clear();
+    const auto meta = read(asset);
+    if (meta.contains("studio_gnm") && meta["studio_gnm"] == true) {
+        s.package_.gnm_head = asset.parent_path()/"portrait/head.naneasset.json";
+        if (meta.contains("gnm_source") || asset == active_model(s.character_path_)) {
+            const auto& doc = s.character_path_;
+            auto base = path(field(meta,"gnm_source"));
+            if (base.empty()) base = path(field(source,"original_model"));
+            graft_base = base.empty() ? doc : doc.parent_path()/base;
+            if (graft_base != doc && !inside(doc.parent_path()/"_studio_versions"/doc.stem().stem(),graft_base))
+                graft_base.clear();
+        }
+    } else graft_base = asset;
+    sync_identity(s.package_.gnm_head);
+}
+
+void StudioMotion::preview_import(CharacterStudioShell& s, const Path& asset) {
+    ImportedCharacter next;
+    std::string error;
+    if (!next.load(asset,error)) throw std::runtime_error(error);
+    const auto& prior = *s.imported_;
+    const auto count = prior.skeleton.bones.size() - prior.controls.size();
+    // The imported clip library uses numeric indices as well as names. Never
+    // swap a body out from underneath it if the source rig changed on disk.
+    if (next.skeleton.bones.size() != count + next.controls.size() ||
+        next.skeleton.root_motion_bone_index != prior.skeleton.root_motion_bone_index)
+        throw std::runtime_error("The source skeleton changed. Reopen the character.");
+    for (std::size_t i=0; i<count; ++i) {
+        const auto& a = prior.skeleton.bones[i];
+        const auto& b = next.skeleton.bones[i];
+        if (a.name != b.name || a.parent_index != b.parent_index || a.inverse_bind_matrix != b.inverse_bind_matrix ||
+            a.local_bind_translation != b.local_bind_translation || a.local_bind_rotation != b.local_bind_rotation ||
+            a.local_bind_scale != b.local_bind_scale)
+            throw std::runtime_error("Incompatible bind pose at " + a.name);
+    }
+    for (auto& c : next.controls) {
+        auto it = std::ranges::find(prior.controls,c.name,&ImportedCharacter::Control::name);
+        if (it != prior.controls.end()) { c.value=it->value; c.pinned=it->pinned; }
+    }
+    const auto t = s.preview_time_;
+    const auto paused = s.preview_paused_;
+    const bool drop_face = next.controls.empty() && field(info,"action")=="face_video";
+    next.clips.clear(); // The current document already owns the unmodified clips.
+    s.imported_ = std::move(next);
+    bind_imported_head(s, asset);
+    if (drop_face) {
+        if (!s.preview_clips_.empty() && s.preview_clips_.back().name.starts_with("Preview / "))
+            s.preview_clips_.pop_back();
+        current.clear();
+        original = {};
+        info = Json::object();
+        s.set_preview_clip("");
+    }
+    s.rebuild_preview_assets();
+    if (!drop_face) s.set_preview_time(t);
+    s.preview_paused_ = paused || drop_face;
+    s.focus_camera_face();
+    page = StudioPanel::face;
+}
+
+void StudioMotion::restore_import(CharacterStudioShell& s) {
+    if (!s.imported_ || s.package_.gnm_head.empty() || graft_base.empty())
+        throw std::runtime_error("Open a character with a replaced head first.");
+    preview_import(s, graft_base);
+    imported_head_dirty = active_model(s.character_path_) != graft_base;
+    s.gnm_edit_dir_.reset();
+    s.mark_package_dirty();
+    s.package_dirty_ = imported_head_dirty;
+    last_error.clear();
+    notice = imported_head_dirty ? "Original head restored. Save to keep this revision." : "Original head restored.";
+}
+
+bool StudioMotion::save_import(CharacterStudioShell& s, std::string& error) {
+    if (building_head()) { error = "Wait for the GNM preview to finish."; return false; }
+    if (!saves_game_model(s)) {
+        if (s.imported_->controls.empty()) { error = "No changes to save."; return false; }
+        return s.imported_->save_pose(error);
+    }
+    Path folder;
+    try {
+        const auto& doc = s.character_path_;
+        const auto base = doc.parent_path();
+        if (profile_path.empty() || active_model(doc) != (field(source,"active").empty() ?
+                doc : base/path(field(source,"active"))))
+            throw std::runtime_error("The active revision changed. Reopen the character.");
+        auto profile = source;
+        if (!pending_import(s)) {
+            // An existing GNM revision may predate automatic game updates.
+            if (!s.imported_->save_pose(error)) return false;
+            publish_imported_model(s.project_directory_/"assets",doc,source,profile);
+            source = std::move(profile);
+            bind_imported_head(s,active_model(doc));
+            notice = "Saved pose and updated the game model. GNM remains editable.";
+            return true;
+        }
+        if (!profile["history"].is_array()) profile["history"]=Json::array();
+        profile["history"].push_back(field(profile,"active"));
+        auto target = graft_base;
+        ImportedCharacter saved;
+        const bool restoring_head = s.package_.gnm_head.empty();
+        if (!restoring_head) {
+            if (!s.imported_->save_pose(error)) return false;
+            folder = unique_folder(s.project_directory_,base/"_studio_versions"/doc.stem().stem(),"gnm");
+            const auto temp = s.gnm_edit_dir_.dir/"graft";
+            for (const auto& entry : fs::recursive_directory_iterator(temp)) {
+                const auto out = folder/entry.path().lexically_relative(temp);
+                if ((GetFileAttributesW(entry.path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    throw std::runtime_error("Unexpected link in GNM revision.");
+                if (entry.is_directory()) fs::create_directory(out);
+                else if (entry.is_regular_file()) fs::copy_file(entry.path(),out);
+                else throw std::runtime_error("Unexpected file in GNM revision.");
+            }
+            const auto license = executable_directory().value()/"character_studio/LICENSES/GOOGLE_GNM.txt";
+            fs::copy_file(license,folder/"GOOGLE_GNM.txt");
+            fs::copy_file(license,folder/"portrait/GOOGLE_GNM.txt");
+            target = folder/"studio.naneasset.json";
+            auto meta = read(target);
+            meta["gnm_source"] = graft_base == doc ? "" : utf8(graft_base.lexically_relative(base));
+            write(target,meta);
+            if (!saved.load(target,error)) throw std::runtime_error(error);
+        }
+        profile["active"] = target == doc ? "" : utf8(target.lexically_relative(base));
+        publish_imported_model(s.project_directory_/"assets",doc,source,profile);
+        folder.clear(); // Published. The new revision now owns its files.
+        source = std::move(profile);
+        if (!restoring_head) {
+            s.imported_->root = std::move(saved.root);
+            s.imported_->model = std::move(saved.model);
+            s.imported_->pose_path = std::move(saved.pose_path);
+            bind_imported_head(s,target);
+            s.rebuild_preview_assets();
+            s.focus_camera_face();
+            s.gnm_edit_dir_.reset();
+        }
+        imported_head_dirty = false;
+        notice = restoring_head ? "Restored the original head in Studio and in the game." :
+            "Saved editable GNM revision and updated the game model.";
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        if (!folder.empty()) {
+            std::error_code ec;
+            fs::remove_all(folder,ec);
+            if (ec) error += " Cleanup failed for " + utf8(folder) + " " + ec.message();
+        }
+        return false;
+    }
+}
+
+StudioMotion::Path StudioMotion::active_model(const Path& document) const {
+    const auto folder = document.parent_path();
+    const auto profile = read(folder / (document.stem().stem().wstring()+L".studio.json"));
+    const auto active = field(profile,"active");
+    if (!active.empty()) {
+        const auto p = folder/path(active);
+        if (inside(folder/"_studio_versions"/document.stem().stem(),p) && file(p)) return p;
+    }
+    return document;
+}
+
+void StudioMotion::activate(CharacterStudioShell& s,ICharacterStudioTool& tool,const Path& target,Json profile) {
+    const auto document = s.character_path_;
+    const auto folder = document.parent_path();
+    if (target != document && !inside(folder/"_studio_versions"/document.stem().stem(),target))
+        throw std::runtime_error("Invalid revision path.");
+    std::string error;
+    ImportedCharacter checked;
+    if (!checked.load(target,error)) throw std::runtime_error(error);
+    const auto previous = source;
+    const auto clip = current;
+    auto motion = original;
+    const auto settings = info;
+    const auto t = s.preview_time_;
+    const auto paused = s.preview_paused_;
+    const auto was_page = page;
+    profile["active"] = target == document ? "" : utf8(target.lexically_relative(folder));
+    const bool update_game = previous.contains("original_model") || read(target).value("studio_gnm",false);
+    if (update_game) publish_imported_model(s.project_directory_/"assets",document,previous,profile);
+    else save_profile(profile_path,profile);
+    if (!s.load_character_file(document,tool,error)) {
+        if (update_game) {
+            auto rollback = previous;
+            publish_imported_model(s.project_directory_/"assets",document,profile,rollback);
+        } else save_profile(profile_path,previous);
+        throw std::runtime_error(error);
+    }
+    // Keep unsaved trims and the exact playhead even for lazily decoded takes.
+    bool compatible=!motion.tracks.empty();
+    for (auto& track : motion.tracks) {
+        track.bone_index=s.active_skeleton().find_bone_index(track.bone_name);
+        if (track.bone_index<0) compatible=false;
+    }
+    if (compatible) {
+        current=clip;
+        original=std::move(motion);
+        info=settings;
+        update_preview(s);
+        s.set_preview_time(t);
+        s.preview_paused_=paused;
+    } else if (const auto i=std::ranges::find(takes,clip,&Take::label); i!=takes.end()) {
+        select(s,*i);
+    }
+    page=was_page;
+    last_error.clear();
+    s.set_status("Loaded character revision. Original mesh and takes preserved.",EditorTone::success);
+}
+
+void StudioMotion::refresh_blend(CharacterStudioShell& s) {
+    const auto src = s.project_directory_/path(field(source,"blend"));
+    if (profile_path.empty() || !file(src) || lower(utf8(src.extension()))!=".blend")
+        throw std::runtime_error("Link a saved .blend file first.");
+    start(s,{{"action","blend"},{"source",utf8(src)},{"rig",field(source,"rig")},
+             {"keep_uv",source.contains("keep_uv") && source["keep_uv"]==true},{"update",true}});
+}
+
+void StudioMotion::undo_blend(CharacterStudioShell& s,ICharacterStudioTool& tool) {
+    auto next = source;
+    auto& history = next["history"];
+    if (!history.is_array() || history.empty()) throw std::runtime_error("No earlier Blender revision.");
+    const auto previous=history.back().get<std::string>();
+    history.erase(history.end()-1);
+    activate(s,tool,previous.empty() ? s.character_path_ : s.character_path_.parent_path()/path(previous),next);
+}
+
+void StudioMotion::blender_panel(CharacterStudioShell& s,ICharacterStudioTool& tool) {
+    try {
+        const auto linked = field(source,"blend");
+        const auto src = s.project_directory_/path(linked);
+        if (linked.empty()) {
+            ImGui::TextDisabled("No Blender source linked");
+        } else {
+            ImGui::TextWrapped("%s",utf8(src.filename()).c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",utf8(src).c_str());
+            if (ImGui::Button("Blender")) {
+                if (lower(utf8(src.extension()))!=".blend" || !file(src)) throw std::runtime_error("Relink the .blend source.");
+                open_external(blender_executable(),src);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Update")) {
+                if (s.package_dirty_) throw std::runtime_error("Save the current pose first.");
+                refresh_blend(s);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Refresh from the saved .blend file");
+            if (source.contains("history") && !source["history"].empty()) {
+                if (ImGui::Button("Undo update")) {
+                    if (s.package_dirty_) throw std::runtime_error("Save the current pose first.");
+                    undo_blend(s,tool);
+                }
+            }
+        }
+        if (ImGui::SmallButton(linked.empty() ? "Link .blend..." : "Relink...")) {
+            auto p=pick(s.window_.handle,L"Blender character\0*.blend\0",s.project_directory_);
+            if (!p.empty()) {
+                auto profile=source;
+                profile["blend"]=utf8(inside(s.project_directory_,p) ? p.lexically_relative(s.project_directory_) : p);
+                profile.erase("rig");
+                profile.erase("keep_uv");
+                save_profile(profile_path,profile);
+                source=std::move(profile);
+            }
+        }
+        if (ImGui::CollapsingHeader("Identity")) {
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputText("##label",display_name.data(),display_name.size());
+            if (ImGui::Button("Save name") && display_name[0]) {
+                auto profile=source;
+                profile["name"]=display_name.data();
+                save_profile(profile_path,profile);
+                source=std::move(profile);
+                s.package_.identity.display_name=display_name.data();
+                s.refresh_project_characters();
+                s.update_window_title();
+            }
+        }
+        ImGui::Separator();
+    } catch (const std::exception& e) { last_error=e.what(); }
+}
+
+void StudioMotion::library(CharacterStudioShell& s, ICharacterStudioTool& tool) {
+    ImGui::TextWrapped("%s",project.c_str());
+    ImGui::TextDisabled("%zu characters",s.project_characters_.size());
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##character-filter","Find a character", filter.data(), filter.size());
+    ImGui::BeginDisabled(process != nullptr);
+    if (ImGui::Button("+ New")) {
+        assign(s.new_char_name_buf_,"New Character");
+        assign(s.new_char_slug_buf_,"new_character");
+        if (s.package_dirty_) {
+            s.pending_unsaved_action_ = CharacterStudioShell::PendingUnsavedAction::create_new;
+            s.open_unsaved_modal_ = true;
+        } else s.open_new_char_modal_ = true;
+    }
+    if (ImGui::GetContentRegionAvail().x >= 158.f) ImGui::SameLine();
+    if (ImGui::Button("Import .blend")) {
+        auto p = pick(s.window_.handle,L"Human Generator\0*.blend\0",s.project_directory_);
+        if (!p.empty()) start(s,{{"action","blend"},{"source",utf8(p)}});
+    }
+    if (s.imported_ && !profile_path.empty()) blender_panel(s,tool);
+    if (!reference_scenes.empty()) {
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##project_scenes","Cascadeur scenes...")) {
+            for (const auto& p : reference_scenes)
+                if (ImGui::Selectable(utf8(p.filename()).c_str()))
+                    start(s,{{"action","open_scene"},{"source",utf8(p)}});
+            ImGui::EndCombo();
+        }
+    }
+    if (!rigs.empty()) {
+        ImGui::TextWrapped("Choose a character in %s",utf8(blend.filename()).c_str());
+        for (const auto& name : rigs) {
+            if (ImGui::Button(name.c_str())) {
+                start(s,{{"action","blend"},{"source",utf8(blend)},{"rig",name},{"update",refreshing}});
+                break;
+            }
+        }
+    }
+    if (ImGui::BeginChild("##roster",ImVec2(0,0))) {
+        const auto query = lower(filter.data());
+        int id=0;
+        for (const auto& e : s.project_characters_) {
+            if (!query.empty() && !lower(e.label).contains(query)) continue;
+            ImGui::PushID(id++);
+            const bool active = e.path == s.character_path_;
+            const auto chosen = ImGui::Selectable(e.label.c_str(),active);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",utf8(e.path).c_str());
+            ImGui::PopID();
+            if (chosen && !active) {
+                const auto target = e.path;
+                s.request_open(target,tool);
+                break;
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::EndDisabled();
+}
+
+bool StudioMotion::building_head() const noexcept {
+    return process && process->head;
+}
+
+bool StudioMotion::generating() const noexcept {
+    return process && process->generation;
+}
+
+void StudioMotion::draw_generation(CharacterStudioShell& s) {
+    if (!generating()) return;
+    const auto& job = process->request;
+    const auto elapsed = process->elapsed_seconds();
+    const auto seconds = static_cast<long long>(elapsed);
+    ImGui::TextColored({.47f,.86f,.95f,1.f},"Kimodo  /  %s  /  %s",
+        job.at("model")=="seed" ? "SEED" : "RP",job.at("version").get_ref<const std::string&>().c_str());
+    ImGui::TextWrapped("%s",notice.c_str());
+    char label[64]{};
+    std::snprintf(label,sizeof label,"Generating   %02lld:%02lld",seconds/60,seconds%60);
+    // The C API returns a complete take without step callbacks. Negative
+    // fractions animate ImGui's indeterminate bar without inventing a percentage.
+    ImGui::PushStyleColor(ImGuiCol_PlotHistogram,ImVec4{.10f,.44f,.55f,1.f});
+    ImGui::ProgressBar(-1.f-static_cast<float>(std::fmod(elapsed*.65,1.0)),{-1.f,ImGui::GetFrameHeight()+6.f},label);
+    ImGui::PopStyleColor();
+    ImGui::TextDisabled("%d frames   /   %d steps   /   seed %d",job.at("frames").get<int>(),
+        job.at("steps").get<int>(),job.at("seed").get<int>());
+    if (ImGui::Button("Cancel generation")) {
+        stop();
+        s.motion_dir_.reset();
+        notice.clear();
+        s.set_status("Generation cancelled.",EditorTone::info);
+        return;
+    }
+    ImGui::TextWrapped("%s",job.at("prompt").get_ref<const std::string&>().c_str());
+}
+
+void StudioMotion::animations(CharacterStudioShell& s) {
+    ImGui::BeginDisabled(process != nullptr);
+    if (ImGui::Checkbox("Kimodo",&enabled)) remember();
+    if (enabled) {
+        ImGui::SameLine();
+        ImGui::TextColored(ready ? ImVec4{.44f,.82f,.6f,1} : ImVec4{.97f,.69f,.3f,1},
+            "%s   %s",native ? "NVIDIA" : "kimodo.cpp",ready ? "Ready" : "Setup");
+        const float w = ImGui::GetContentRegionAvail().x;
+        ImGui::SetNextItemWidth(w*.39f);
+        bool change = ImGui::Combo("##backend",&backend,"Auto\0kimodo.cpp\0NVIDIA\0");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(w*.25f);
+        change |= ImGui::Combo("##model",&model,"RP\0SEED\0");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        change |= ImGui::Combo("##version",&version,versions,native ? (model ? 2 : 3) : 1);
+        if (change) { detect(); remember(); }
+        if (ImGui::CollapsingHeader("Model location & download", ready ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::TextWrapped("%s",device.c_str());
+            if (native && gpu<0) ImGui::TextWrapped("CUDA GPU with at least 17 GiB required. Select Auto to use kimodo.cpp.");
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputText("##location",model_path.data(),model_path.size());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",model_path.data());
+            if (ImGui::IsItemDeactivatedAfterEdit()) { check_model(); remember(); }
+            if (ImGui::Button("Browse...")) {
+                const auto p = pick(s.window_.handle,native ? L"NVIDIA checkpoint\0config.yaml\0" :
+                    L"Kimodo model\0*.gguf\0",path(model_path.data()).parent_path());
+                if (!p.empty()) {
+                    assign(model_path,utf8(native ? p.parent_path() : p));
+                    remember();
+                    detect();
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Download")) start(s,generation("install"));
+            ImGui::SameLine();
+            if (ImGui::Button("Detect")) { config.erase(model_key); detect(); remember(); }
+            ImGui::TextWrapped("%s",native ?
+                "Requires CUDA and Hugging Face access to Meta Llama 3. Uses HF_TOKEN or the local login." :
+                "RP or SEED 1.1 GB + shared encoder 8.2 GB. Existing files are verified.");
+        }
+        ImGui::InputTextMultiline("##prompt",prompt.data(),prompt.size(),{-1,54});
+        if (!prompt[0] && !ImGui::IsItemActive()) {
+            auto pos=ImGui::GetItemRectMin();
+            ImGui::GetWindowDrawList()->AddText({pos.x+7,pos.y+6},ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                "Describe the motion...");
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Describe the motion, e.g. A person waves with their right hand.");
+        ImGui::SetNextItemWidth(w*.17f);
+        ImGui::DragInt("Frames",&frames,1,30,300);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(w*.14f);
+        ImGui::DragInt("Steps",&steps,1,1,200);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(w*.21f);
+        ImGui::DragInt("Seed",&seed,1,0,2147483646);
+        ImGui::SetNextItemWidth(w*.46f);
+        ImGui::InputTextWithHint("##newtake","Take name",title.data(),title.size());
+        ImGui::SameLine();
+        const char* hint = generation_hint();
+        ImGui::BeginDisabled(hint != nullptr);
+        if (!hint) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{.10f,.36f,.45f,1.f});
+        if (ImGui::Button("Generate & play",{-1,0}) && start(s,generation("generate"))) ImGui::SetScrollY(0.f);
+        if (!hint) ImGui::PopStyleColor();
+        ImGui::EndDisabled();
+        if (hint) ImGui::TextWrapped("%s",hint);
+        else if (!ready && model_error!=last_error) ImGui::TextWrapped("%s",model_error.c_str());
+    }
+    ImGui::Separator();
+    if (ImGui::Button("Import take...")) {
+        const auto p = pick(s.window_.handle,L"Animations\0*.npz;*.naneanim;*.fbx\0",s.project_directory_);
+        if (!p.empty()) {
+            const auto ext = lower(utf8(p.extension()));
+            const auto label = utf8(p.stem());
+            if (ext == ".fbx") start(s,{{"action","return"},{"name",label},{"source",utf8(p)}});
+            else select(s,{label,{{"action",ext == ".npz" ? "npz" : "file"},{"source",utf8(p)},{"name",label}}});
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Export FBX")) start(s,{{"action","export"},{"name",s.preview_clip()},{"open",false}});
+    ImGui::SameLine();
+    if (ImGui::Button("Cascadeur")) start(s,{{"action","export"},{"name",s.preview_clip()},{"open",true}});
+    if (!last_export.empty()) {
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##exchange",utf8(last_export.parent_path().filename()).c_str())) {
+            for (const auto& f : exchanges)
+                if (ImGui::Selectable(utf8(f.parent_path().filename()).c_str(),f==last_export)) last_export=f;
+            ImGui::EndCombo();
+        }
+        if (ImGui::Button("Folder")) {
+            try { open_external(last_export.parent_path()); } catch (const std::exception& e) { last_error = e.what(); }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reopen")) {
+            start(s,{{"action","open_scene"},{"source",utf8(last_export)}});
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Pull edits"))
+            start(s,{{"action","pull"},{"name",std::string(title.data())+"_casc"},{"source",utf8(last_export)}});
+        ImGui::SameLine();
+        if (ImGui::Button("FBX...")) {
+            const auto p = pick(s.window_.handle,L"Cascadeur animation\0*.fbx\0",last_export.parent_path());
+            if (!p.empty()) start(s,{{"action","return"},{"source",utf8(p)},{"name",utf8(p.stem())+"_edit"}});
+        }
+    }
+    ImGui::EndDisabled();
+}
+
+void StudioMotion::properties(CharacterStudioShell& s) {
+    ImGui::BeginDisabled(process != nullptr);
+    char archive[48]{};
+    std::snprintf(archive,sizeof archive,"Removed (%zu)",removed.size());
+    const float archive_width = ImGui::CalcTextSize(archive).x + ImGui::GetStyle().FramePadding.x*2.f;
+    ImGui::SetNextItemWidth(removed.empty() ? -1.f : -archive_width-ImGui::GetStyle().ItemSpacing.x);
+    ImGui::InputTextWithHint("##take-filter","Find a clip",clip_filter.data(),clip_filter.size());
+    if (!removed.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button(archive)) ImGui::OpenPopup("##removed");
+        ImGui::SetNextWindowSizeConstraints({190,0},{480,320});
+        if (ImGui::BeginPopup("##removed")) {
+            ImGui::TextDisabled("Select a clip to restore");
+            ImGui::Separator();
+            std::string restore;
+            for (const auto& name : removed) {
+                if (ImGui::Selectable(name.c_str())) restore=name;
+            }
+            ImGui::EndPopup();
+            if (!restore.empty()) set_removed(s,std::move(restore),false);
+        }
+    }
+    const auto query = lower(clip_filter.data());
+    std::string remove;
+    if (ImGui::BeginChild("##takes",{0,std::max(88.f,ImGui::GetContentRegionAvail().y*.44f)},ImGuiChildFlags_Borders)) {
+        const auto display = [&](const std::string& name) {
+            if (removed.contains(name) || (!query.empty() && !lower(name).contains(query))) return false;
+            const bool selected = ImGui::Selectable(name.c_str(),current == name);
+            if (ImGui::BeginPopupContextItem()) {
+                ImGui::TextDisabled("%s",name.c_str());
+                if (ImGui::MenuItem("Remove from list")) remove=name;
+                ImGui::EndPopup();
+            }
+            return selected;
+        };
+        for (const auto& clip : s.preview_clips_) {
+            if (!clip.name.starts_with("Preview / ") && display(clip.name)) {
+                select(s,{clip.name,{{"action","embedded"}}});
+                break;
+            }
+        }
+        for (const auto& take : takes) {
+            if (display(take.label)) { select(s,take); break; }
+        }
+    }
+    ImGui::EndChild();
+    if (!remove.empty()) set_removed(s,std::move(remove),true);
+    if (has_clip(s,current)) {
+        if (ImGui::SmallButton("Remove")) set_removed(s,current,true);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove from this character's list. Restore anytime from Removed.");
+        if (!current.empty()) ImGui::SameLine();
+    }
+    if (!current.empty() && !original.tracks.empty()) {
+        ImGui::TextWrapped("%s   %.2f s   %.1f fps",current.c_str(),original.duration_seconds,original.ticks_per_second);
+        bool changed = ImGui::Checkbox("Loop",&loop);
+        ImGui::SameLine();
+        changed |= ImGui::Checkbox("In place",&in_place);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-55);
+        changed |= ImGui::SliderFloat("Speed",&speed,.1f,3.f,"%.2fx",ImGuiSliderFlags_AlwaysClamp);
+        const float gap = std::min(.001f,original.duration_seconds);
+        ImGui::SetNextItemWidth(-55);
+        changed |= ImGui::SliderFloat("Start",&first,0.f,last-gap,"%.3f s",ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetNextItemWidth(-55);
+        changed |= ImGui::SliderFloat("End",&last,first+gap,original.duration_seconds,"%.3f s",ImGuiSliderFlags_AlwaysClamp);
+        if (changed) update_preview(s);
+        ImGui::SetNextItemWidth(-125);
+        ImGui::InputText("##name",title.data(),title.size());
+        ImGui::SameLine();
+        if (ImGui::Button("Save as copy",{-1,0})) save_copy(s);
+        if (field(info, "action") == "face_video") {
+            auto i = std::ranges::find(takes, current, &Take::label);
+            if (!s.imported_ && i != takes.end()) {
+                const auto file_path = path(field(i->job, "source"));
+                bool included = std::ranges::find(s.package_.face_takes, file_path) != s.package_.face_takes.end();
+                if (ImGui::Checkbox("Include in Cook & Verify", &included)) include_face_take(s, file_path, included);
+            }
+            if (info.contains("tracking") && info["tracking"].is_object()) {
+                const auto& stats = info.at("tracking");
+                if (stats.contains("samples") && stats.contains("missed") && stats.at("samples").is_number_unsigned()
+                    && stats.at("missed").is_number_unsigned())
+                    ImGui::TextDisabled("Source   %u samples, %u missed",stats.at("samples").get<unsigned>(),stats.at("missed").get<unsigned>());
+            }
+        }
+        if (info.contains("prompt")) {
+            ImGui::TextWrapped("%s %s  /  %s  /  %s frames, %s steps, seed %s",
+                field(info,"model","rp").c_str(),field(info,"version","v1.1").c_str(),
+                field(info,"backend","kimodo.cpp").c_str(),info["frames"].dump().c_str(),
+                info["steps"].dump().c_str(),info["seed"].dump().c_str());
+            if (ImGui::Button("Reuse prompt and settings")) {
+                assign(prompt,field(info,"prompt"));
+                model = field(info,"model") == "seed";
+                if (field(info,"backend")=="nvidia" && gpu>=0) backend=2;
+                if (field(info,"backend")=="cpp") backend=1;
+                version = field(info,"version")=="v1" ? 1 : field(info,"version")=="v1.2" ? 2 : 0;
+                for (auto [key,value] : {std::pair{"frames",&frames},{"steps",&steps},{"seed",&seed}})
+                    if (info[key].is_number_integer()) *value = info[key].get<int>();
+                detect();
+            }
+            ImGui::TextWrapped("%s",field(info,"prompt").c_str());
+        }
+    } else ImGui::TextWrapped("Select a clip to edit it. Right-click a clip to remove it from the list.");
+    ImGui::EndDisabled();
+}
+
+StudioMotion::Json StudioMotion::summary(const CharacterStudioShell& s) const {
+    Json labels = Json::array();
+    const auto hint = generation_hint();
+    for (auto& clip : s.preview_clips_)
+        if (!clip.name.starts_with("Preview / ") && !removed.contains(clip.name)) labels.push_back(clip.name);
+    for (auto& item : takes) if (!removed.contains(item.label)) labels.push_back(item.label);
+    return {{"clips",labels},{"removed_clips",removed},{"selected",current},{"playing",!s.preview_paused_},{"time",s.preview_time_},
+        {"busy",bool(process)},{"generating",generating()},
+        {"face_models",{{"gnm",gnm_ready},{"gmr",gmr_ready},{"glr_small",glr_ready}}},
+        {"gnm_identity",{{"editable",editable_identity},{"seed",applied_identity.seed},
+                        {"blend",applied_identity.blend},{"adjustments",applied_identity.adjustments}}},
+        {"face_tracking",field(info,"action")=="face_video" && info.contains("tracking") ? info.at("tracking") : Json::object()},
+        {"face_takes",s.package_.face_takes.size()},
+        {"generation_seconds",generating() ? process->elapsed_seconds() : 0.0},
+        {"error",last_error},{"notice",notice},{"output",utf8(last_export)},
+        {"source",source},{"asset",s.preview_model_rel_},{"generate_enabled",enabled && !hint},
+        {"generation_hint",hint ? hint : ""},
+        {"device",device},{"ready",ready},{"model_error",model_error},{"kimodo",generation("generate")},{"layout",s.four_views_ ? 4 : 1},
+        {"instances",s.renderer_.skinning_active_node_count()},{"rigs",rigs},{"directory",utf8(directory)}};
+}
+} // namespace nane

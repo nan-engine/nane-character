@@ -23,4 +23,8 @@ struct CharacterHeadBinding {
 void apply_gnm_expression(const CookedSkeletonAsset& skeleton,
                           const FacialPreviewParams& facial, SkeletonPose& pose) noexcept;
 
+// Edit the synchronized OpenXR channels. Only bind to a specific rig for display or export.
+[[nodiscard]] bool read_face_take(const std::filesystem::path& file, AnimationClip& output, std::string& error);
+[[nodiscard]] bool bind_face_take(const CookedSkeletonAsset& skeleton, AnimationClip& clip, std::string& error);
+
 } // namespace nane

@@ -2367,8 +2367,23 @@ bool load_character_package_file(
         path.stem().stem().string(), "Character");
     pkg.extra_root_json = extract_unknown_keys_json(
         doc,
-        {"schema", "version", "identity", "body", "gnm_head", "gnm_knit_collar", "gnm_two_view", "morph_pins", "sculpt_strokes",
+        {"schema", "version", "identity", "body", "gnm_head", "gnm_knit_collar", "gnm_two_view", "morph_pins", "face_takes", "sculpt_strokes",
          "wardrobe", "paint_strokes", "voice", "acting", "dialogue"});
+
+    if (doc.contains("face_takes")) {
+        const auto& takes = doc["face_takes"];
+        if (!takes.is_array() || takes.size() > 64) { error = "Invalid face take list."; return false; }
+        for (const auto& take : takes) {
+            if (!take.is_string()) { error = "Expected a face take path."; return false; }
+            const auto& file = take.get_ref<const std::string&>();
+            const auto relative = std::filesystem::path(std::u8string(file.begin(), file.end()));
+            if (relative.has_root_path() || relative.extension() != ".naneanim" || file.contains('\0')) {
+                error = "Expected a relative .naneanim face take path.";
+                return false;
+            }
+            pkg.face_takes.push_back((std::filesystem::absolute(path).parent_path() / relative).lexically_normal());
+        }
+    }
 
     if (doc.contains("gnm_head")) {
         if (!doc["gnm_head"].is_string()) { error = "Expected a GNM model path."; return false; }
@@ -2651,8 +2666,15 @@ static bool write_character_package(
     const std::filesystem::path& path,
     const CharacterPackage& input_package,
     const std::filesystem::path& final_path,
-    std::string& error) {
+    std::string& error,
+    bool preview_only = false) {
     CharacterPackage p = input_package;
+    // The private preview snapshot can be on a different drive from the project.
+    // Only persistent documents need project-relative links to authoring files.
+    if (preview_only) {
+        p.gnm_head.clear();
+        p.face_takes.clear();
+    }
     sanitize_character_package(p);
 
     Json body_json{
@@ -2848,6 +2870,12 @@ static bool write_character_package(
         for (const auto& c : p.morph_controls) {
             if (c.pinned) root["morph_pins"][c.name] = c.value;
         }
+    }
+    for (const auto& take : p.face_takes) {
+        const auto relative = take.lexically_relative(std::filesystem::absolute(final_path).parent_path());
+        if (relative.empty()) { error = "Cannot resolve the face take relative to the package."; return false; }
+        const auto bytes = relative.generic_u8string();
+        root["face_takes"].push_back(std::string(bytes.begin(), bytes.end()));
     }
     merge_extra_object(root, p.extra_root_json);
 
@@ -6954,7 +6982,8 @@ static bool cook_character_package(
     const CharacterCookOptions& options,
     CharacterCookReport& out_report,
     std::optional<std::reference_wrapper<CharacterPreviewGeometry>> preview,
-    std::string& error) {
+    std::string& error,
+    const std::filesystem::path& document = {}) {
     error.clear();
     out_report = CharacterCookReport{};
     CharacterPackage pkg = input_pkg;
@@ -6985,20 +7014,34 @@ static bool cook_character_package(
     report.character_slug = slug;
     const auto model_directory = std::filesystem::path("characters") / slug;
     const auto project_assets = project_directory / "assets";
-    StudioAssetPublication publication;
-    if (!publication.begin(project_assets, model_directory, error)) return false;
+    // Keep one lock for this character across Save, Cook and headless export.
+    StudioAssetPublication assets_publication, paired_publication;
+    if (!assets_publication.begin(project_assets, model_directory, error)) return false;
+    const bool paired = !document.empty();
+    const auto prefix = paired ? std::filesystem::path("assets") : std::filesystem::path{};
+    if (paired && !paired_publication.begin(project_directory, prefix/model_directory, error)) return false;
+    auto& publication = paired ? paired_publication : assets_publication;
     std::error_code ec;
     if (!options.overwrite_existing && std::filesystem::exists(project_assets / model_directory, ec)) {
         error = "Character asset directory already exists and overwrite is disabled.";
         return false;
     }
     if (ec) { error = "Cannot inspect character destination: " + ec.message(); return false; }
-    const auto& asset_root = publication.staging_root();
+    const auto asset_root = paired ? publication.staging_root()/prefix : publication.staging_root();
     const auto staging_dir = asset_root / model_directory;
     // Save source snapshot of the .nanechar.json inside source/<slug>.nanechar.json
     const std::string source_rel = "source/" + slug + ".nanechar.json";
+    if (options.update_model_only && std::filesystem::exists(project_assets/model_directory, ec) &&
+        !std::filesystem::is_empty(project_assets/model_directory, ec) &&
+        !std::filesystem::is_regular_file(project_assets/model_directory/source_rel, ec)) {
+        error = "Another asset already uses assets/characters/" + slug + ". Save under a different name.";
+        return false;
+    }
+    if (ec) { error = "Cannot inspect character destination: " + ec.message(); return false; }
+    if (paired && !write_character_package(publication.staging_root()/document, pkg,
+                                            project_directory/document, error)) return false;
     if (!write_character_package((staging_dir / source_rel).make_preferred(), pkg,
-                                  project_assets / model_directory / source_rel, error)) {
+                                  project_assets / model_directory / source_rel, error, preview.has_value())) {
         return false;
     }
     ++report.cooked_file_count;
@@ -7174,10 +7217,10 @@ static bool cook_character_package(
 
     // 5. Write voice WAV + .naneaudio.json AND extract spoken facial clips
     std::vector<std::filesystem::path> staged_audio_rel;
-    if (options.bake_voice_lines) {
+    if (options.bake_voice_lines || options.update_model_only) {
         const std::filesystem::path voice_dir =
             asset_root / "audio" / "voices" / slug;
-        std::filesystem::create_directories(voice_dir, ec);
+        if (options.bake_voice_lines) std::filesystem::create_directories(voice_dir, ec);
         for (const DialogueNodeSpec& node : pkg.dialogue.nodes) {
             const SynthesizedSpeechClip speech = synthesize_dialogue_speech(
                 node.voice_clip_id,
@@ -7185,6 +7228,8 @@ static bool cook_character_package(
                 pkg.voice,
                 mesh.skeleton,
                 pkg.identity.seed);
+            if (!speech.facial_clip.tracks.empty()) clips.push_back(speech.facial_clip);
+            if (!options.bake_voice_lines) continue;
             const std::string wav_name = speech.line_id + ".wav";
             const std::string aud_name = speech.line_id + ".naneaudio.json";
             if (!write_pcm_wav_file(
@@ -7210,12 +7255,26 @@ static bool cook_character_package(
                 std::filesystem::path("audio") / "voices" / slug / aud_name);
             report.cooked_file_count += 2U;
 
-            if (!speech.facial_clip.tracks.empty()) {
-                clips.push_back(speech.facial_clip);
-            }
         }
     }
 
+    // The editor loads a selected take on demand. Cook only explicitly linked takes
+    // and resolve the bone names again against the exported detail tier.
+    const auto first_face_clip = clips.size();
+    if (!preview) {
+        std::uintmax_t budget = 128ULL << 20;
+        for (const auto& file : pkg.face_takes) {
+            const auto size = std::filesystem::file_size(file, ec);
+            if (ec || size > budget) {
+                error = "Missing face take or combined 128 MiB limit exceeded: " + utf8_from_path(file);
+                return false;
+            }
+            budget -= size;
+            auto& clip = clips.emplace_back();
+            if (!read_face_take(file, clip, error) || !bind_face_take(mesh.skeleton, clip, error)) return false;
+            clip.name = "Face / " + utf8_from_path(file.parent_path().filename());
+        }
+    }
     Json anims_array = Json::array();
     for (AnimationClip& clip : clips) {
         // Keep authoring clips intact so unpinning immediately restores the animation.
@@ -7235,7 +7294,9 @@ static bool cook_character_package(
                 it->translations = {{0.F, glm::vec3(c.value, 0.F, 0.F)}};
             }
         }
-        const std::string clip_slug = sanitize_character_slug(clip.name);
+        const auto clip_index = anims_array.size();
+        const std::string clip_slug = clip_index < first_face_clip ? sanitize_character_slug(clip.name)
+            : "face_take_" + std::to_string(clip_index - first_face_clip + 1);
         const std::string anim_rel = "animations/" + clip_slug + ".naneanim";
         if (!write_cooked_anim_file((staging_dir / anim_rel).make_preferred(), clip, error)) {
             return false;
@@ -7322,6 +7383,13 @@ static bool cook_character_package(
             "https://www.triplegangers.com/ (CC BY 3.0, https://creativecommons.org/licenses/by/3.0/).";
     }
     if (!head.morphs.empty()) {
+        const auto dir = executable_directory();
+        const auto license = dir ? read_template_extension(*dir / "character_studio/LICENSES/GOOGLE_GNM.txt")
+                                 : std::vector<std::uint8_t>{};
+        if (license.empty()) { error = "Missing Google GNM license."; return false; }
+        model_json["gnm_attribution"] = "Google GNM v4.0 Head and OpenXR Head, Copyright 2026 Google LLC. "
+            "Geometry and expression basis adapted to the Nane body and morph palette.\n" +
+            std::string(license.begin(), license.end());
         model_json["morphs"] = "mesh/head.nanemorph";
         model_json["skinned_lods"] = false;
         model_json["generate_lods"] = false;
@@ -7359,7 +7427,7 @@ static bool cook_character_package(
     report.audio_assets_relative = std::move(staged_audio_rel);
 
     // 8. Publish Dialogue Graph (.nanedlg.json) compatible with GameUiRuntime
-    {
+    if (!options.update_model_only) {
         const std::filesystem::path dlg_rel =
             std::filesystem::path("dialogues") / (slug + ".nanedlg.json");
         Json dlg_nodes = Json::array();
@@ -7514,7 +7582,20 @@ static bool cook_character_package(
     if (options.verify_before_publish &&
         !verify_cooked_character_outputs(asset_root.parent_path(), report, error)) return false;
 
-    std::vector<std::filesystem::path> entries{model_directory};
+    std::vector<std::filesystem::path> entries;
+    if (options.update_model_only) {
+        // Save must not remove additional files created alongside the model.
+        // Put the descriptor after its dependencies and the editable file last.
+        std::filesystem::recursive_directory_iterator it(staging_dir,ec);
+        for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (it->is_directory(ec)) continue;
+            if (ec) break;
+            const auto relative = it->path().lexically_relative(asset_root);
+            if (relative != report.model_asset_relative) entries.push_back(relative);
+        }
+        if (ec) { error = "Cannot collect saved model files: " + ec.message(); return false; }
+        entries.push_back(report.model_asset_relative);
+    } else entries.push_back(model_directory);
     for (const auto& audio : report.audio_assets_relative) {
         if (std::ranges::find(entries, audio) != entries.end()) continue;
         auto wav = audio;
@@ -7525,6 +7606,10 @@ static bool cook_character_package(
     for (const auto& sidecar : {report.dialogue_relative, report.loc_en_relative,
              report.loc_ru_relative, report.npc_prefab_relative, report.player_prefab_relative}) {
         if (!sidecar.empty()) entries.push_back(sidecar);
+    }
+    if (paired) {
+        for (auto& entry : entries) entry = prefix/entry;
+        entries.push_back(document);
     }
     if (!publication.commit(entries, error)) return false;
     out_report = std::move(report);
@@ -7537,6 +7622,19 @@ static bool cook_character_package(
         preview->get() = {std::move(mesh), std::move(clips)};
     }
     return true;
+}
+
+bool save_character_to_project(const std::filesystem::path& document, const CharacterPackage& package,
+    const std::filesystem::path& project_directory, const CharacterCookOptions& options,
+    CharacterCookReport& report, std::string& error) {
+    const auto relative = std::filesystem::absolute(document).lexically_normal().lexically_relative(
+        std::filesystem::absolute(project_directory).lexically_normal());
+    if (StudioAssetPublication::valid_relative_path(relative) && *relative.begin() != "assets")
+        return cook_character_package(package, project_directory, options, report, std::nullopt, error, relative);
+    // External documents and the source snapshot inside a cooked asset are
+    // outside the editable project tree. Keep their existing save semantics.
+    return save_character_package_file(document,package,error) &&
+           cook_character_package_to_project(package,project_directory,options,report,error);
 }
 
 bool cook_character_package_to_project(const CharacterPackage& package,

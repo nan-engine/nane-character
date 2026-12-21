@@ -621,23 +621,25 @@ bool CharacterStudioShell::parse_cli_args(
             if (!val) {
                 return false;
             }
-            out_args.screenshot_path = std::filesystem::path(*val);
+            out_args.screenshot_path = std::filesystem::path(std::u8string(val->begin(),val->end()));
             continue;
         }
         if (arg == "--project") {
+            out_args.open_project = true;
             const auto val = require_value(i, arg);
             if (!val) {
                 return false;
             }
-            out_args.project_directory = std::filesystem::path(*val);
+            out_args.project_directory = std::filesystem::path(std::u8string(val->begin(), val->end()));
             continue;
         }
         if (arg == "--character" || arg == "--input") {
+            out_args.explicit_character = true;
             const auto val = require_value(i, arg);
             if (!val) {
                 return false;
             }
-            const std::filesystem::path p(*val);
+            const std::filesystem::path p(std::u8string(val->begin(), val->end()));
             if (p.has_parent_path() || p.extension() == ".json") {
                 out_args.character_path = p;
             } else {
@@ -646,6 +648,7 @@ bool CharacterStudioShell::parse_cli_args(
             continue;
         }
         if (arg == "--slug") {
+            out_args.explicit_character = true;
             const auto val = require_value(i, arg);
             if (!val) {
                 return false;
@@ -842,14 +845,18 @@ int CharacterStudioShell::run(
 
         if (!preview_paused_) {
             preview_time_ += dt_seconds;
-            if (!package_.gnm_head.empty() && !preview_matching_) {
+            if ((imported_ || !package_.gnm_head.empty() || motion_.page == StudioPanel::animations ||
+                 preview_clip_name_.starts_with("Preview / ")) && !preview_matching_) {
                 const auto it = std::ranges::find(preview_clips_, preview_clip_name_, &AnimationClip::name);
-                if (it != preview_clips_.end() && it->duration_seconds > 0.F && preview_time_ > it->duration_seconds)
+                if (it != preview_clips_.end() && it->duration_seconds > 0.F && preview_time_ > it->duration_seconds) {
                     preview_time_ = wrap_clip_time(preview_time_, it->duration_seconds, it->looping);
+                    if (!it->looping) preview_paused_ = true;
+                }
             }
         }
 
         poll_ai_completion(tool);
+        motion_.poll(*this, tool);
         if (!imported_) tool.on_frame_tick(*this, dt_seconds);
 
         if (renderer_.poll_assets()) {
@@ -1031,17 +1038,25 @@ void CharacterStudioShell::initialize_gui(
         throw std::runtime_error(err);
     }
 
+    if (args.open_project && !args.explicit_character) {
+        character_path_.clear();
+        refresh_project_characters();
+        character_path_ = project_characters_.empty() ?
+            default_character_package_path(project_directory_,args.character_slug) : project_characters_.front().path;
+    }
     if (ImportedCharacter::accepts(character_path_)) {
         if (!load_character_file(character_path_, tool, err)) throw std::runtime_error(err);
+    } else if (args.open_project && !args.explicit_character && project_characters_.empty()) {
+        package_ = make_default_character_package(args.character_slug,"New Character");
+        set_status("Create your first character or import a Blender scene.",EditorTone::info);
     } else if (!load_or_create_character_package(
             character_path_, args.character_slug, package_, err)) {
         package_ = make_default_character_package(args.character_slug, args.character_slug);
         set_status("Created fresh character template: " + err, EditorTone::warning);
     } else {
-        set_status("Loaded " + character_path_.filename().string(), EditorTone::success);
+        set_status("Loaded " + path_utf8(character_path_.filename()), EditorTone::success);
     }
     if (!imported_) apply_cli_preview_overrides(args, package_);
-    package_dirty_ = false;
     last_cook_verified_ = false;
     refresh_project_characters();
     if (!imported_) {
@@ -1172,11 +1187,19 @@ void CharacterStudioShell::initialize_gui(
         n->get().light.intensity_candela = 13.0F;
         n->get().light.range = 7.5F;
     }
+    studio_lights_ = {key_id,fill_id,rim_id};
     preview_node_id_ = preview_scene_.create_node("CharacterPreview", SceneNodeKind::model);
+    for (auto& id : more_views_) {
+        id = preview_scene_.create_node("CharacterView", SceneNodeKind::model);
+        preview_scene_.node(id)->get().visible = false;
+    }
+    four_views_ = args.find_option("layout") == "quad";
+    if (args.has_flag("face")) motion_.page = StudioPanel::face;
+    else if (imported_ || args.has_flag("animations")) motion_.page = StudioPanel::animations;
 
     rebuild_preview_assets();
     preview_rebuild_requested_ = false;
-    if (args.focus_face || (imported_ && imported_->extent.y < .9F)) {
+    if (args.focus_face || motion_.page == StudioPanel::face || (imported_ && imported_->extent.y < .9F)) {
         focus_camera_face();
     } else if (imported_) {
         focus_camera_full_body();
@@ -1195,9 +1218,24 @@ void CharacterStudioShell::initialize_gui(
     // Flush initial package-loaded defaults before applying deterministic CLI preview overrides.
     if (!imported_) tool.on_frame_tick(*this, 0.0F);
 
+    if (const auto prompt = args.find_option("kimodo-prompt")) {
+        copy_cstr(motion_.prompt.data(), motion_.prompt.size(), *prompt);
+        motion_.page = StudioPanel::animations;
+    }
+
     if (const auto clip_opt = args.find_option("clip")) {
         if (!clip_opt->empty()) {
-            set_preview_clip(*clip_opt);
+            if (clip_removed(*clip_opt)) throw std::runtime_error("Restore this clip from Removed first.");
+            const auto take = std::ranges::find(motion_.takes,*clip_opt,&StudioMotion::Take::label);
+            if (take == motion_.takes.end()) set_preview_clip(*clip_opt);
+            else {
+                motion_.select(*this,*take);
+                while (motion_.process) {
+                    motion_.poll(*this,tool);
+                    if (motion_.process) SDL_Delay(20);
+                }
+                if (!motion_.last_error.empty()) throw std::runtime_error(motion_.last_error);
+            }
         }
     }
     if (const auto time_opt = args.find_option("anim-time")) {
@@ -1277,8 +1315,11 @@ void CharacterStudioShell::initialize_gui(
 }
 
 void CharacterStudioShell::shutdown_gui() noexcept {
+    motion_.stop();
+    motion_dir_.reset();
     running_ = false;
     brush_preview_worker_.stop();
+    gnm_edit_dir_.reset();
     stop_mcp_reader();
     ai_thread_.request_stop();
     if (ai_thread_.joinable()) {
@@ -1402,6 +1443,7 @@ void CharacterStudioShell::rebuild_preview_assets() {
         preview_surface_ = {};
         preview_error_.clear();
         preview_model_rel_ = imported_->model;
+        sync_views();
         if (auto node = preview_scene_.node(preview_node_id_)) {
             node->get().asset_path = preview_model_rel_;
             node->get().transform = SceneTransform{};
@@ -1443,6 +1485,7 @@ void CharacterStudioShell::install_preview(BakedPreview&& preview) {
         renderer_.reset_editor_asset_cache();
     }
     preview_model_rel_ = preview.report.model_asset_relative.generic_string();
+    sync_views();
     if (auto node = preview_scene_.node(preview_node_id_)) {
         node->get().asset_path = preview_model_rel_;
         node->get().transform = SceneTransform{};
@@ -1471,10 +1514,14 @@ void CharacterStudioShell::install_preview(BakedPreview&& preview) {
     }
     displayed_surface_valid_ = false;
     preview_clips_ = std::move(preview.geometry.clips);
+    motion_.sync_identity(package_.gnm_head);
+    if (frame_loaded_character_ || !preview_height_meters_) motion_.attach(*this);
+    else if (!motion_.current.empty()) motion_.update_preview(*this);
     motion_player_ = {};
     set_bind_pose(preview_mesh().skeleton, preview_pose_);
     if (frame_loaded_character_) {
-        focus_camera_full_body();
+        if (motion_.page == StudioPanel::face) focus_camera_face();
+        else focus_camera_full_body();
         frame_loaded_character_ = false;
     } else if (preview_height_meters_ > 0.0F && preview_height_meters_ != package_.body.height_meters) {
         // Keep the same framing when a new stature moves the face in the viewport.
@@ -1506,10 +1553,10 @@ void CharacterStudioShell::set_grid_visible(bool enabled) {
     show_grid_ = enabled;
     if (auto stage = preview_scene_.node(stage_id_)) {
         stage->get().asset_path = studio::stage_asset(show_grid_);
-        stage->get().visible = stage_ready_;
+        stage->get().visible = stage_ready_ && !four_views_;
     }
     if (auto floor = preview_scene_.node(floor_id_)) {
-        floor->get().visible = !stage_ready_;
+        floor->get().visible = !stage_ready_ && !four_views_;
         floor->get().material.model = show_grid_ ? MaterialModel::prototype_grid : MaterialModel::standard;
     }
     preview_scene_.mark_content_changed();
@@ -1728,6 +1775,7 @@ void CharacterStudioShell::refresh_project_characters() {
     for (const auto& p : discovered) {
         project_characters_.push_back(DiscoveredCharacterEntry{p, make_label(p)});
     }
+    motion_.scan(*this);
     if (!character_path_.empty()) {
         std::error_code ec;
         const std::filesystem::path cur_norm =
@@ -1745,7 +1793,7 @@ void CharacterStudioShell::refresh_project_characters() {
                 break;
             }
         }
-        if (!found) {
+        if (!found && (package_dirty_ || std::filesystem::is_regular_file(character_path_,ec))) {
             project_characters_.push_back(
                 DiscoveredCharacterEntry{character_path_, make_label(character_path_)});
         }
@@ -1756,9 +1804,12 @@ bool CharacterStudioShell::load_character_file(
     const std::filesystem::path& selected,
     ICharacterStudioTool& tool,
     std::string& error) {
+    if (motion_.process) { error = "Wait for the animation job or cancel it."; return false; }
     auto path = selected;
     CharacterPackage loaded{};
     std::optional<ImportedCharacter> model;
+    bool opening_portrait = false;
+    bool new_document = false;
     // Prefer the editable document when opening a linked portrait or a Studio
     // cook. A name match alone must never swap in an unrelated character.
     if (ImportedCharacter::accepts(selected)) {
@@ -1767,7 +1818,41 @@ bool CharacterStudioShell::load_character_file(
         const auto source = folder / "source" / filename;
         const auto linked = folder.parent_path() / "characters" / filename;
         std::error_code ec;
-        if (folder.filename() == "assets" && std::filesystem::is_regular_file(linked, ec)) {
+        const auto owner = folder.parent_path();
+        const auto document = owner.parent_path().parent_path() / (owner.filename().wstring()+L".naneasset.json");
+        if (owner.parent_path().filename() == "_studio_versions" &&
+            (selected.filename() == "game.naneasset.json" || selected.filename() == "studio.naneasset.json") &&
+            std::filesystem::is_regular_file(document, ec) &&
+            std::filesystem::equivalent(motion_.active_model(document), folder/"studio.naneasset.json", ec)) {
+            // A previously copied path to the active revision still opens its owner.
+            path = document;
+        } else if (owner.parent_path().filename() == "heads" && StudioMotion::studio_head(selected) &&
+            std::filesystem::equivalent(owner.parent_path(), project_directory_ / "characters/heads", ec)) {
+            // Older portraits may predate the first save of their character.
+            // Open them for editing without replacing a different saved head.
+            opening_portrait = true;
+            const auto slug = sanitize_character_slug(path_utf8(owner.filename()));
+            for (unsigned i = 0; i < 1000; ++i) {
+                const auto name = i == 0 ? slug : slug + "_portrait_" + std::to_string(i);
+                const auto candidate = default_character_package_path(project_directory_, name);
+                if (!std::filesystem::exists(candidate, ec)) {
+                    if (ec) { error = ec.message(); return false; }
+                    loaded = make_default_character_package(name, name);
+                    loaded.gnm_head = selected;
+                    new_document = true;
+                    path = candidate;
+                    break;
+                }
+                CharacterPackage saved;
+                std::string diagnostic;
+                if (load_character_package_file(candidate, saved, diagnostic) && !saved.gnm_head.empty() &&
+                    std::filesystem::equivalent(saved.gnm_head, selected, ec)) {
+                    path = candidate;
+                    break;
+                }
+            }
+            if (path == selected) { error = "Cannot find a free portrait document name."; return false; }
+        } else if (folder.filename() == "assets" && std::filesystem::is_regular_file(linked, ec)) {
             CharacterPackage candidate;
             std::string diagnostic;
             if (load_character_package_file(linked, candidate, diagnostic) && !candidate.gnm_head.empty() &&
@@ -1781,17 +1866,17 @@ bool CharacterStudioShell::load_character_file(
     }
     if (ImportedCharacter::accepts(path)) {
         model.emplace();
-        if (!model->load(path, error)) {
+        if (!model->load(motion_.active_model(path), error)) {
             set_status("Open failed: " + error, EditorTone::danger);
             return false;
         }
-        loaded.identity.slug = model->name;
-        loaded.identity.display_name = model->name;
+        loaded.identity.slug = path_utf8(path.stem().stem());
+        loaded.identity.display_name = loaded.identity.slug;
         if (!loaded.identity.display_name.empty()) {
             auto& first = loaded.identity.display_name.front();
             if (first >= 'a' && first <= 'z') first = static_cast<char>(first - 'a' + 'A');
         }
-    } else if (!load_character_package_file(path, loaded, error)) {
+    } else if (!new_document && !load_character_package_file(path, loaded, error)) {
         set_status("Load failed: " + error, EditorTone::danger);
         return false;
     }
@@ -1815,7 +1900,7 @@ bool CharacterStudioShell::load_character_file(
     preview_matches_document_ = false;
     ++package_revision_;
     character_path_ = path;
-    package_dirty_ = false;
+    package_dirty_ = new_document;
     last_cook_report_.reset();
     last_cook_verified_ = false;
     preview_rebuild_requested_ = true;
@@ -1823,7 +1908,10 @@ bool CharacterStudioShell::load_character_file(
         tool.on_package_loaded(package_);
         tool.on_workspace_changed(*this, active_workspace_);
     }
-    refresh_project_characters();
+    if (std::ranges::find(project_characters_, path, &DiscoveredCharacterEntry::path) == project_characters_.end())
+        refresh_project_characters();
+    if (imported_) motion_.attach(*this);
+    motion_.page = opening_portrait ? StudioPanel::face : imported_ ? StudioPanel::animations : StudioPanel::character;
     update_window_title();
     set_status("Loaded " + (imported_ ? imported_->model : path_utf8(character_path_.filename())), EditorTone::success);
     return true;
@@ -1835,6 +1923,7 @@ void CharacterStudioShell::apply_new_character(
     ICharacterStudioTool& tool) {
     stop_speech_preview();
     leave_import();
+    motion_.page = StudioPanel::character;
     sanitize_character_package(pkg);
     package_ = std::move(pkg);
     frame_loaded_character_ = true;
@@ -1873,33 +1962,17 @@ bool CharacterStudioShell::save_character_as_slug(
 
 bool CharacterStudioShell::save_character(std::string& error) {
     if (imported_) {
-        if (imported_->controls.empty()) {
-            error = "This model has no morph controls to save.";
-            set_status(error, EditorTone::warning);
-            return false;
-        }
-        if (!imported_->save_pose(error)) {
-            set_status("Pose save failed: " + error, EditorTone::danger);
+        const bool revision = motion_.saves_game_model(*this);
+        if (!motion_.save_import(*this,error)) {
+            set_status("Save failed: " + error, EditorTone::danger);
             return false;
         }
         package_dirty_ = false;
         update_window_title();
-        set_status("Saved " + imported_->name + ".nanepose.json", EditorTone::success);
+        set_status(revision ? motion_.notice : "Saved " + imported_->name + ".nanepose.json", EditorTone::success);
         return true;
     }
-    if (character_path_.empty()) {
-        character_path_ = default_character_package_path(
-            project_directory_, package_.identity.slug);
-    }
-    if (!save_character_package_file(character_path_, package_, error)) {
-        set_status("Save failed: " + error, EditorTone::danger);
-        return false;
-    }
-    package_dirty_ = false;
-    refresh_project_characters();
-    update_window_title();
-    set_status("Saved " + character_path_.filename().string(), EditorTone::success);
-    return true;
+    return cook_to_project_with_options(CharacterCookOptions::model_only(), true, error);
 }
 
 bool CharacterStudioShell::cook_to_project_with_options(
@@ -1907,22 +1980,39 @@ bool CharacterStudioShell::cook_to_project_with_options(
     const bool verify_after_cook,
     std::string& error) {
     if (imported_) { error = "This model is already cooked."; return false; }
-    if (!save_character(error)) {
+    if (character_path_.empty()) {
+        character_path_ = default_character_package_path(
+            project_directory_, package_.identity.slug);
+    }
+    if (motion_.building_head()) {
+        error = "Wait for the GNM preview to finish or cancel it before saving.";
+        set_status(error, EditorTone::warning);
+        return false;
+    }
+    if (!motion_.publish_head(*this, error)) {
+        set_status("Save failed: " + error, EditorTone::danger);
         return false;
     }
 
     auto cook_options = opts;
     cook_options.verify_before_publish = verify_after_cook;
     CharacterCookReport report{};
-    if (!cook_character_package_to_project(
-            package_, project_directory_, cook_options, report, error)) {
+    if (!save_character_to_project(
+            character_path_, package_, project_directory_, cook_options, report, error)) {
         last_cook_verified_ = false;
-        set_status("Cook failed: " + error, EditorTone::danger);
+        set_status((opts.update_model_only ? "Save failed: " : "Cook failed: ") + error, EditorTone::danger);
         return false;
     }
 
+    package_dirty_ = false;
+    refresh_project_characters();
+    update_window_title();
     last_cook_report_ = report;
     last_cook_verified_ = verify_after_cook;
+    if (opts.update_model_only) {
+        set_status("Saved character and updated assets/" + report.model_asset_relative.generic_string(), EditorTone::success);
+        return true;
+    }
     set_status(
         std::string(verify_after_cook ? "Cooked & verified " : "Cooked ") +
             std::to_string(report.cooked_file_count) +
@@ -1942,6 +2032,9 @@ bool CharacterStudioShell::cook_to_project(std::string& error) {
 
 void CharacterStudioShell::leave_import() {
     if (!imported_) return;
+    motion_.graft_base.clear();
+    motion_.imported_head_dirty = false;
+    gnm_edit_dir_.reset();
     imported_.reset();
     preview_clips_.clear();
     preview_clip_name_ = "idle";
@@ -1952,6 +2045,11 @@ void CharacterStudioShell::leave_import() {
 }
 
 void CharacterStudioShell::request_open(const std::filesystem::path& path, ICharacterStudioTool& tool) {
+    if (motion_.process) { set_status("Wait for the animation job or cancel it.",EditorTone::warning); return; }
+    if (ascii_lower(path_utf8(path.extension())) == ".blend") {
+        motion_.start(*this,{{"action","blend"},{"source",path_utf8(path)}});
+        return;
+    }
     if (package_dirty_) {
         pending_unsaved_action_ = PendingUnsavedAction::switch_character;
         pending_switch_path_ = path;
@@ -1973,7 +2071,8 @@ void CharacterStudioShell::choose_document(ICharacterStudioTool& tool, bool link
     dialog.nMaxFile = static_cast<DWORD>(path.size());
     dialog.lpstrTitle = link_head ? L"Link a GNM OpenXR portrait to this body" : L"Open character or import a Nane model";
     dialog.lpstrFilter = link_head ? L"GNM portrait\0*.naneasset.json\0" :
-                         L"Characters and models\0*.nanechar.json;*.naneasset.json\0"
+                         L"Characters and models\0*.nanechar.json;*.naneasset.json;*.blend\0"
+                         L"Human Generator\0*.blend\0"
                          L"Nane models\0*.naneasset.json\0Character packages\0*.nanechar.json\0";
     dialog.lpstrInitialDir = project_directory_.c_str();
     dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -2008,7 +2107,7 @@ void CharacterStudioShell::sample_imported_pose() {
         set_bind_pose(skeleton, preview_pose_);
     } else {
         if (preview_time_ > clip->duration_seconds)
-            preview_time_ = wrap_clip_time(preview_time_, clip->duration_seconds, true);
+            preview_time_ = wrap_clip_time(preview_time_, clip->duration_seconds, clip->looping);
         sample_animation_clip(skeleton, *clip, preview_time_, false, preview_pose_);
     }
     imported_->apply_controls(preview_pose_);
@@ -2026,12 +2125,15 @@ void CharacterStudioShell::draw_model_inspector() {
     ImGui::TextWrapped("%s", doc.model.c_str());
     ImGui::Spacing();
     ImGui::Text("%zu vertices    %zu triangles", doc.vertex_count, doc.triangle_count);
+    const auto clip_count = static_cast<std::size_t>(std::ranges::count_if(preview_clips_,
+        [&](const AnimationClip& clip) { return !clip_removed(clip.name); }));
     ImGui::Text("%zu bones    %zu morphs    %zu %s", doc.skeleton.bones.size(),
-                doc.controls.size(), preview_clips_.size(), preview_clips_.size() == 1 ? "clip" : "clips");
+                doc.controls.size(), clip_count, clip_count == 1 ? "clip" : "clips");
     ImGui::Spacing();
     ui_kit_.section_header(EditorIcon::play, "Animation");
-    if (preview_clips_.empty()) ImGui::TextDisabled("No clips in this model");
+    if (clip_count == 0) ImGui::TextDisabled("No clips selected for preview");
     for (const auto& clip : preview_clips_) {
+        if (clip_removed(clip.name)) continue;
         if (ImGui::Selectable(clip.name.c_str(), preview_clip_name_ == clip.name)) {
             set_preview_clip(clip.name);
             bind_pose_override_ = false;
@@ -2106,7 +2208,7 @@ void CharacterStudioShell::draw_model_timeline() {
     }
     const float duration = clip->duration_seconds;
     const float time = preview_matching_ ? motion_player_.time : preview_time_;
-    constexpr float rate = 30.F;
+    const float rate = std::clamp(clip->ticks_per_second, 1.F, 1000.F);
     const int count = static_cast<int>(std::clamp(std::round(duration * rate), 1.F, 1000000.F));
     const float local = time > duration ? wrap_clip_time(time, duration, clip->looping) : time;
     const float phase = std::clamp(local / duration, 0.f, 1.f);
@@ -2125,7 +2227,7 @@ void CharacterStudioShell::draw_model_timeline() {
     d.AddRectFilled({left,y + 29},{left + length,y + 52}, ImGui::GetColorU32(studio::accent));
     d.AddRectFilled({left,y + 51},{x,y + 53}, ImGui::GetColorU32(studio::blue));
     char label[64]{};
-    std::snprintf(label, sizeof(label), "%d / %d    30 fps", static_cast<int>(std::round(phase * count)), count);
+    std::snprintf(label, sizeof(label), "%d / %d    %.1f fps", static_cast<int>(std::round(phase * count)), count, rate);
     d.AddText({origin.x + 8,y + 4}, ink, label);
     d.AddText({origin.x + 8,y + 32}, subtle, preview_matching_ ? "Motion matching" : "Animation");
     const float per_frame = length / static_cast<float>(count);
@@ -2168,7 +2270,7 @@ void CharacterStudioShell::handle_sdl_event(
     }
     if (event.type == SDL_EVENT_QUIT || (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
         event.window.windowID == main_window_id_)) {
-        if ((imported_ || !package_.gnm_head.empty()) && package_dirty_) {
+        if (package_dirty_) {
             pending_unsaved_action_ = PendingUnsavedAction::close;
             open_unsaved_modal_ = true;
         } else {
@@ -2252,6 +2354,9 @@ bool CharacterStudioShell::render_gui_frame(
             std::min(.35f, timeline / std::max(1.f, main_vp->WorkSize.y)), &bottom, &center);
         ImGui::DockBuilderSplitNode(center, ImGuiDir_Right,
             std::min(.48f, sidebar / std::max(1.f, main_vp->WorkSize.x)), &control, &center);
+        ImGuiID library = 0;
+        ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, .222f, &library, &center);
+        ImGui::DockBuilderDockWindow("Project characters",library);
         ImGui::DockBuilderSplitNode(control, ImGuiDir_Down, .51F, &properties, &control);
         ImGui::DockBuilderDockWindow("Character Viewport", center);
         ImGui::DockBuilderDockWindow("Character", control);
@@ -2261,15 +2366,66 @@ bool CharacterStudioShell::render_gui_frame(
         dock_layout_initialized_ = true;
     }
 
+    if (ImGui::Begin("Project characters")) motion_.library(*this,tool);
+    ImGui::End();
     if (ImGui::Begin("Character")) {
-        if (imported_) draw_model_inspector();
+        const auto panel = [&](const char* label, StudioPanel target) {
+            const bool active = motion_.page == target;
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, studio::accent);
+            if (ImGui::Button(label)) {
+                motion_.page = target;
+                if (target == StudioPanel::face) {
+                    motion_.check_face_models();
+                    focus_camera_face();
+                }
+            }
+            if (active) ImGui::PopStyleColor();
+        };
+        panel("Character", StudioPanel::character);
+        ImGui::SameLine();
+        panel("Face", StudioPanel::face);
+        ImGui::SameLine();
+        panel("Animations", StudioPanel::animations);
+        ImGui::Separator();
+        if (motion_.generating()) {
+            motion_.draw_generation(*this);
+        } else if (motion_.process) {
+            if (ImGui::Button("Cancel")) {
+                motion_.stop();
+                motion_dir_.reset();
+                motion_.notice.clear();
+            }
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s",motion_.notice.c_str());
+        }
+        if (!motion_.last_error.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1,.48f,.39f,1});
+            ImGui::TextWrapped("%s",motion_.last_error.c_str());
+            ImGui::PopStyleColor();
+            if (ImGui::SmallButton("Dismiss")) motion_.last_error.clear();
+        }
+        if (motion_.page == StudioPanel::face) motion_.face_panel(*this);
+        else if (motion_.page == StudioPanel::animations) {
+            if (!motion_.generating()) motion_.animations(*this);
+        }
+        else if (imported_) draw_model_inspector();
         else tool.draw_left_panel(*this, actions);
     }
     ImGui::End();
 
     draw_viewport_panel(tool, actions);
     if (ImGui::Begin("Properties")) {
-        if (imported_) draw_morph_editor();
+        if (motion_.page == StudioPanel::animations) motion_.properties(*this);
+        else if (motion_.page == StudioPanel::face) {
+            motion_.identity_panel(*this);
+            ImGui::BeginDisabled(motion_.building_head());
+            if (!imported_ && studio::section("Head shape")) draw_head_sliders(package_.body.face, actions);
+            if ((imported_ ? !imported_->controls.empty() : !package_.morph_controls.empty()) &&
+                studio::section("OpenXR facial channels", false))
+                draw_morph_editor();
+            ImGui::EndDisabled();
+        }
+        else if (imported_) draw_morph_editor();
         else {
             if (!package_.morph_controls.empty() && active_workspace_ == CharacterStudioWorkspace::acting_dialogue &&
                 studio::section("OpenXR facial channels", false)) {
@@ -2284,6 +2440,8 @@ bool CharacterStudioShell::render_gui_frame(
 
     if (ImGui::Begin("Timeline & Output", nullptr, ImGuiWindowFlags_HorizontalScrollbar)) {
         if (ImGui::Button(preview_paused_ ? "Play" : "Pause", {64,0})) {
+            const auto it = std::ranges::find(preview_clips_,preview_clip(),&AnimationClip::name);
+            if (preview_paused_ && it!=preview_clips_.end() && preview_time_>=it->duration_seconds) set_preview_time(0);
             preview_paused_ = !preview_paused_;
             bind_pose_override_ = false;
         }
@@ -2296,6 +2454,7 @@ bool CharacterStudioShell::render_gui_frame(
         ImGui::SetNextItemWidth(148);
         if (ImGui::BeginCombo("##clip", preview_matching_ ? "Motion matching" : preview_clip_name_.c_str())) {
             for (const auto& clip : preview_clips_) {
+                if (clip_removed(clip.name)) continue;
                 if (ImGui::Selectable(clip.name.c_str(), clip.name == preview_clip_name_)) {
                     set_preview_clip(clip.name);
                     bind_pose_override_ = false;
@@ -2303,7 +2462,7 @@ bool CharacterStudioShell::render_gui_frame(
             }
             ImGui::EndCombo();
         }
-        if (!imported_) {
+        if (!imported_ && motion_.page == StudioPanel::character) {
             ImGui::SameLine();
             tool.draw_bottom_panel(*this, actions);
         }
@@ -2359,6 +2518,7 @@ bool CharacterStudioShell::render_gui_frame(
     }
 
     FrameTimings timings{};
+    if (four_views_) render_four_views();
     if (renderer_.draw_frame(timings, camera_.view_matrix(), draw_data)) {
         displayed_surface_valid_ = preview_matches_document_ && submitted_scene_revision_ != 0 &&
             preview_available_;
@@ -2403,12 +2563,14 @@ void CharacterStudioShell::draw_top_toolbar(
     };
     const auto refresh = [&] {
         refresh_project_characters();
+        motion_.attach(*this);
         set_status("Found " + std::to_string(project_characters_.size()) + " character(s).", EditorTone::info);
     };
     constexpr const char* workspaces[]{"Anatomy & Groom", "Wardrobe & Paint", "Acting & Dialogue", "Cook & Verify"};
     constexpr const char* keys[]{"1","2","3","4"};
-    const bool can_save = !imported_ || !imported_->controls.empty();
-    const auto* save_label = imported_ ? "Save pose" : "Save";
+    const bool revision = motion_.pending_import(*this);
+    const bool can_save = !imported_ || revision || !imported_->controls.empty();
+    const auto* save_label = motion_.saves_game_model(*this) ? "Save & update game" : "Save pose";
     if (ImGui::BeginMainMenuBar()) {
         ImGui::TextDisabled("nane");
         if (ImGui::BeginMenu("File")) {
@@ -2439,6 +2601,12 @@ void CharacterStudioShell::draw_top_toolbar(
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Animation")) {
+            if (ImGui::MenuItem("Face editor & video")) {
+                motion_.page = StudioPanel::face;
+                motion_.check_face_models();
+                focus_camera_face();
+            }
+            if (ImGui::MenuItem("Animation library & Kimodo")) motion_.page = StudioPanel::animations;
             if (ImGui::MenuItem(preview_paused_ ? "Play" : "Pause", "Space")) {
                 preview_paused_ = !preview_paused_;
                 bind_pose_override_ = false;
@@ -2449,6 +2617,7 @@ void CharacterStudioShell::draw_top_toolbar(
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
+            if (ImGui::MenuItem("Four views",nullptr,four_views_)) set_four_views(!four_views_);
             if (ImGui::MenuItem("Frame body", "F")) focus_camera_full_body();
             if (ImGui::MenuItem("Frame face", "G")) focus_camera_face();
             ImGui::Separator();
@@ -2515,6 +2684,7 @@ void CharacterStudioShell::draw_top_toolbar(
             int index = static_cast<int>(active_workspace_);
             ImGui::SetNextItemWidth(175);
             if (ImGui::Combo("##workspace", &index, workspaces, 4)) {
+                motion_.page = StudioPanel::character;
                 set_workspace(static_cast<CharacterStudioWorkspace>(index), &tool);
             }
             ImGui::SameLine(0,10);
@@ -2641,8 +2811,13 @@ void CharacterStudioShell::draw_modals(ICharacterStudioTool& tool) {
             new_pkg.body.detail_tier = static_cast<CharacterDetailTier>(new_char_tier_);
             const std::filesystem::path target_path =
                 default_character_package_path(project_directory_, final_slug);
-            apply_new_character(std::move(new_pkg), target_path, tool);
-            ImGui::CloseCurrentPopup();
+            std::error_code ec;
+            if (std::filesystem::exists(target_path,ec) || ec || motion_.process) {
+                set_status("Choose an unused slug and finish any pending animation task.", EditorTone::warning);
+            } else {
+                apply_new_character(std::move(new_pkg), target_path, tool);
+                ImGui::CloseCurrentPopup();
+            }
         }
         ImGui::SameLine();
         if (ui_kit_.action_button(
@@ -2687,6 +2862,11 @@ void CharacterStudioShell::draw_viewport_panel(
     const ImVec2 img_min = ImGui::GetItemRectMin();
     const ImVec2 img_max = ImGui::GetItemRectMax();
     const bool over_image = ImGui::IsItemHovered();
+    if (four_views_) {
+        draw_four_views(img_min,img_max);
+        ImGui::End();
+        return;
+    }
     const ImVec2 controls{img_min.x + 8.f, img_min.y + 7.f};
     ImGui::SetCursorScreenPos(controls);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{.028f,.028f,.028f,.78f});
@@ -2704,6 +2884,8 @@ void CharacterStudioShell::draw_viewport_panel(
     view("High", 0, 1.35f);
     ImGui::SameLine(0,1);
     if (ImGui::SmallButton("Face")) focus_camera_face();
+    ImGui::SameLine(0,6);
+    if (ImGui::SmallButton("2 x 2")) set_four_views(true);
     const auto end_controls = ImGui::GetItemRectMax();
     ImGui::PopStyleColor();
     const bool hovered = over_image && !ImGui::IsMouseHoveringRect(controls, end_controls);
@@ -2983,13 +3165,49 @@ void CharacterStudioShell::process_mcp_commands(
                 {"capabilities", {{"tools", Json::object()}}},
             });
         } else if (method == "tools/list") {
+            const Json clip_name_schema = {
+                {"type","object"}, {"properties", {{"name", {{"type","string"}}}}}, {"required", {"name"}}};
             send_ok(Json{{"tools", Json::array({
                 {{"name", "get_character_summary"}, {"description", "Inspect current character metadata & stats"}},
-                {{"name", "list_project_characters"}, {"description", "List .nanechar.json packages in the project"}},
+                {{"name", "list_project_characters"}, {"description", "List editable and skinned project characters"}},
+                {{"name", "animation_state"}, {"description", "Current character clips, Kimodo, viewport and pending task"}},
+                {{"name", "setup_face_models"}, {"description", "Install or verify the local Google face models"}},
+                {{"name", "edit_gnm_identity"}, {"description", "Edit the current GNM identity. Offsets use head 0-169, eyes 170-172 and teeth 173-252. Poll animation_state."},
+                 {"inputSchema", {{"type","object"}, {"properties",{
+                    {"seed",{{"type","integer"},{"minimum",0},{"maximum",2147483647}}},
+                    {"blend",{{"type","number"},{"minimum",0},{"maximum",1}}},
+                    {"index",{{"type","integer"},{"minimum",0},{"maximum",252}}},
+                    {"offset",{{"type","number"},{"minimum",-3},{"maximum",3}}},
+                    {"reset",{{"type","boolean"}}}}}}}},
+                {{"name", "restore_original_head"}, {"description", "Preview the imported body with its original head. Save to keep the change."}},
+                {{"name", "create_gnm_head"}, {"description", "Create a GNM head from a portrait or video frame. Imported bodies can also use a saved head.naneasset.json."},
+                 {"inputSchema", {{"type","object"}, {"properties",{
+                    {"path",{{"type","string"}}},{"neutral_seconds",{{"type","number"},{"minimum",0}}},
+                    {"seed",{{"type","integer"},{"minimum",0},{"maximum",2147483647}}},
+                    {"photo_color",{{"type","boolean"}}}}}}}},
+                {{"name", "import_face_video"}, {"description", "Create a facial performance from local video. Poll animation_state."},
+                 {"inputSchema", {{"type","object"}, {"properties",{
+                    {"path",{{"type","string"}}},{"name",{{"type","string"}}},
+                    {"neutral_seconds",{{"type","number"},{"minimum",0}}},
+                    {"gain",{{"type","number"},{"minimum",.25},{"maximum",2}}}}},
+                    {"required",{"path"}}}}},
+                {{"name", "preview_animation"}, {"description", "Preview a named project clip"}, {"inputSchema", clip_name_schema}},
+                {{"name", "remove_animation"}, {"description", "Remove a clip from this character's list, keeping source files"},
+                 {"inputSchema", clip_name_schema}},
+                {{"name", "restore_animation"}, {"description", "Restore a named clip from removed_clips"}, {"inputSchema", clip_name_schema}},
+                {{"name", "set_viewport_layout"}, {"description", "Select one or four synchronized views"}},
+                {{"name", "generate_take"}, {"description", "Generate a new local Kimodo take"}},
+                {{"name", "import_blend"}, {"description", "Import a Human Generator character into the project"}},
+                {{"name", "refresh_blend"}, {"description", "Reload the linked armature from Blender"}},
+                {{"name", "undo_blend"}, {"description", "Return to the previous character revision"}},
+                {{"name", "export_cascadeur"}, {"description", "Save selected motion and skinned character to FBX"}},
+                {{"name", "pull_cascadeur"}, {"description", "Import the current edit.casc scene as a separate clip"}},
+                {{"name", "import_cascadeur"}, {"description", "Load edited FBX as a new take"}},
+                {{"name", "save_take"}, {"description", "Save a new clip with optional trimming, speed, loop and in_place"}},
                 {{"name", "load_character"}, {"description", "Open .nanechar.json or .naneasset.json by path, or a package by slug"}},
                 {{"name", "new_character"}, {"description", "Create a new character template in memory"}},
                 {{"name", "set_workspace_tab"}, {"description", "Switch active workspace (gen|outfit|act|cook)"}},
-                {{"name", "save_character"}, {"description", "Save the character package or the imported model's .nanepose.json"}},
+                {{"name", "save_character"}, {"description", "Save the editable character and update its game model. Imported morph-only poses save to .nanepose.json."}},
                 {{"name", "set_morph"}, {"description", "Pin an imported morph, or release it with null"},
                  {"inputSchema", {{"type","object"}, {"properties",{
                     {"name", {{"type","string"}}},
@@ -3007,10 +3225,104 @@ void CharacterStudioShell::process_mcp_commands(
                 {{"name", "ai_generate_acting"}, {"description", "Generate locomotion temperament, voice & dialogue via AI"}},
                 {{"name", "ai_generate_full_character"}, {"description", "Generate full character spec via AI"}},
             })}});
-        } else if ((imported_ || !package_.gnm_head.empty()) && package_dirty_ &&
+        } else if (package_dirty_ &&
                    (call_name == "load_character" || call_name == "new_character" || call_name == "request_quit") &&
                    (!call_args.contains("discard_changes") || call_args["discard_changes"] != true)) {
             send_err(-32000, "Save the document or specify discard_changes before leaving this model.");
+        } else if (call_name == "refresh_blend" || call_name == "undo_blend") {
+            if (motion_.process || package_dirty_) { send_err(-32000,"Finish editing the active model first."); continue; }
+            try {
+                if (call_name == "refresh_blend") motion_.refresh_blend(*this);
+                else motion_.undo_blend(*this,tool);
+                if (!motion_.last_error.empty()) send_err(-32000,motion_.last_error);
+                else send_ok(motion_.summary(*this));
+            } catch (const std::exception& e) { send_err(-32000,e.what()); }
+        } else if (call_name == "animation_state") {
+            send_ok(motion_.summary(*this));
+        } else if (call_name == "set_viewport_layout") {
+            set_four_views(call_args.contains("layout") && call_args["layout"] == 4);
+            send_ok(motion_.summary(*this));
+        } else if (motion_.process && call_name != "request_quit" && call_name != "get_character_summary") {
+            send_err(-32000,"Animation worker busy");
+        } else if (call_name == "restore_original_head") {
+            try {
+                motion_.restore_import(*this);
+                send_ok(motion_.summary(*this));
+            } catch (const std::exception& e) { send_err(-32000,e.what()); }
+        } else if (call_name == "edit_gnm_identity") {
+            try {
+                if (motion_.edit_identity(*this,call_args)) send_ok(motion_.summary(*this));
+                else send_err(-32000, motion_.last_error);
+            } catch (const std::exception& e) { send_err(-32602,e.what()); }
+        } else if (call_name == "setup_face_models" || call_name == "create_gnm_head" || call_name == "import_face_video") {
+            try {
+                Json job = {{"action","face_setup"}};
+                if (call_name == "create_gnm_head") {
+                    job = {{"action","face_head"},{"source",call_args.value("path",std::string{})},
+                           {"photo_color",call_args.value("photo_color",true)},
+                           {"neutral_seconds",call_args.value("neutral_seconds",0.f)}};
+                    if (call_args.contains("seed")) { job["seed"]=call_args.at("seed"); job["blend"]=1.f; }
+                } else if (call_name == "import_face_video") {
+                    job = {{"action","face_video"},{"source",call_args.at("path").get<std::string>()},
+                           {"name",call_args.value("name",std::string{"face_take"})},
+                           {"gain",call_args.value("gain",1.f)},{"neutral_seconds",call_args.value("neutral_seconds",0.f)}};
+                }
+                if (motion_.start(*this, std::move(job))) send_ok(motion_.summary(*this));
+                else send_err(-32000, motion_.last_error);
+            } catch (const std::exception& e) { send_err(-32602,e.what()); }
+        } else if (call_name == "remove_animation" || call_name == "restore_animation") {
+            if (!call_args.contains("name") || !call_args["name"].is_string()) {
+                send_err(-32602,"Specify a clip name.");
+                continue;
+            }
+            motion_.set_removed(*this,call_args["name"].get<std::string>(),call_name=="remove_animation");
+            if (motion_.last_error.empty()) send_ok(motion_.summary(*this));
+            else send_err(-32000,motion_.last_error);
+        } else if (call_name == "preview_animation" || call_name == "generate_take" ||
+                   call_name == "export_cascadeur" || call_name == "import_blend" ||
+                   call_name == "pull_cascadeur" || call_name == "import_cascadeur" || call_name == "save_take") {
+            try {
+                motion_.page = StudioPanel::animations;
+                const auto name = call_args.value("name",std::string{"new_take"});
+                if (call_name == "preview_animation") {
+                    if (clip_removed(name) || name.starts_with("Preview / "))
+                        throw std::runtime_error("Clip not found in the list.");
+                    const auto i = std::ranges::find(motion_.takes,name,&StudioMotion::Take::label);
+                    if (i != motion_.takes.end()) motion_.select(*this,*i);
+                    else if (std::ranges::find(preview_clips_,name,&AnimationClip::name)!=preview_clips_.end())
+                        motion_.select(*this,{name,{{"action","embedded"}}});
+                    else throw std::runtime_error("Clip not found");
+                } else if (call_name == "save_take") {
+                    const float start = call_args.value("first",0.f);
+                    const float end = call_args.value("last",motion_.original.duration_seconds);
+                    const float speed = call_args.value("speed",1.f);
+                    if (start < 0 || end <= start || end > motion_.original.duration_seconds || speed<.1f || speed>3.f)
+                        throw std::runtime_error("Invalid timing");
+                    motion_.first = start; motion_.last=end; motion_.speed=speed;
+                    motion_.in_place=call_args.value("in_place",motion_.in_place);
+                    motion_.loop=call_args.value("loop",motion_.loop);
+                    copy_cstr(motion_.title.data(),motion_.title.size(),name);
+                    motion_.save_copy(*this);
+                } else if (call_name == "generate_take") {
+                    motion_.model = call_args.value("model",std::string{"rp"}) == "seed";
+                    motion_.detect();
+                    auto request = motion_.generation("generate");
+                    request["name"] = name;
+                    request["prompt"] = call_args.at("prompt").get<std::string>();
+                    for (auto key : {"seed","frames","steps"}) if (call_args.contains(key)) request[key]=call_args.at(key).get<int>();
+                    motion_.start(*this,std::move(request));
+                } else if (call_name == "export_cascadeur") {
+                    motion_.start(*this,{{"action","export"},{"name",preview_clip()},{"open",call_args.value("open",false)}});
+                } else if (call_name == "pull_cascadeur") {
+                    if (motion_.last_export.empty()) throw std::runtime_error("Export a clip first.");
+                    motion_.start(*this,{{"action","pull"},{"source",path_utf8(motion_.last_export)},{"name",name}});
+                } else {
+                    motion_.start(*this,{{"action",call_name == "import_blend" ? "blend" : "return"},
+                        {"source",call_args.at("path").get<std::string>()},{"name",name},{"rig",call_args.value("rig",std::string{})}});
+                }
+                if (motion_.last_error.empty()) send_ok(motion_.summary(*this));
+                else send_err(-32000,motion_.last_error);
+            } catch (const std::exception& e) { send_err(-32602,e.what()); }
         } else if (call_name == "get_character_summary") {
             Json summary;
             if (imported_) {
@@ -3030,9 +3342,19 @@ void CharacterStudioShell::process_mcp_commands(
                     {"clip", preview_clip_name_}, {"time", preview_time_}, {"paused", preview_paused_},
                     {"dirty", package_dirty_},
                 };
+                if (!package_.gnm_head.empty()) {
+                    summary["gnm_head"] = path_utf8(package_.gnm_head);
+                    summary["studio_model"] = path_utf8(doc.pose_path.parent_path()/"studio.naneasset.json");
+                    summary["game_model"] = path_utf8(motion_.game_model(*this));
+                    summary["rig_bones"] = doc.skeleton.bones.size() - doc.controls.size();
+                }
             } else {
                 summary = character_summary_json(package_, character_path_, project_directory_,
                     preview_mesh(), active_workspace_, last_cook_verified_);
+                const auto& slug = package_.identity.slug;
+                const auto game = project_directory_/"assets/characters"/slug/(slug+".naneasset.json");
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(game,ec)) summary["game_model"] = path_utf8(game);
                 if (!package_.gnm_head.empty()) {
                     summary["gnm_head"] = path_utf8(package_.gnm_head);
                     summary["clip"] = preview_clip_name_;
@@ -3134,6 +3456,11 @@ void CharacterStudioShell::process_mcp_commands(
             new_pkg.body.detail_tier = *tier;
             const std::filesystem::path target_path =
                 default_character_package_path(project_directory_, final_slug);
+            std::error_code ec;
+            if (std::filesystem::exists(target_path,ec) || ec) {
+                send_err(-32602,"A character with this slug already exists.");
+                continue;
+            }
             apply_new_character(std::move(new_pkg), target_path, tool);
             send_ok(Json{
                 {"created", true},
@@ -3157,8 +3484,15 @@ void CharacterStudioShell::process_mcp_commands(
             });
         } else if (call_name == "save_character") {
             std::string err;
+            const bool revision = motion_.pending_import(*this);
             if (save_character(err)) {
-                send_ok(Json{{"saved", true}, {"path", path_utf8(imported_ ? imported_->pose_path : character_path_)}});
+                Json result = {{"saved", true}, {"path", path_utf8(revision ? motion_.profile_path :
+                    imported_ ? imported_->pose_path : character_path_)}};
+                if (imported_ && motion_.source.contains("original_model"))
+                    result["game_model"] = path_utf8(character_path_);
+                else if (!imported_ && last_cook_report_)
+                    result["game_model"] = path_utf8(project_directory_/"assets"/last_cook_report_->model_asset_relative);
+                send_ok(result);
             } else {
                 send_err(-32000, err);
             }

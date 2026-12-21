@@ -13,21 +13,195 @@ All character workflows live in a single native executable (`nane_character_stud
 | **3. Acting, Voice & Dialogue** | `act` / `acting` / `dialogue` / `3` | Acting AI, locomotion & temperament controls, procedural keyframe clip inspector (`idle`, `walk`, `run`, `greet`, `alert`), FACS facial expression preview (`neutral`, `friendly`, `suspicious`, `happy`, `angry`, `focused`), bilingual EN/RU formant voice synthesizer + real-time SDL audio playback & WAV export, branching dialogue node & choice editor |
 | **4. Cook & Verify** | `cook` / `export` / `verify` / `4` | Live package dependency & topology summary, tier-native texture resolution or an explicit size up to 4096, selective output toggles (`--no-voice`, `--no-prefabs`, `--no-loc`), publish into `<project>/assets/` (model, materials, textures, animation clips, voice, dialogue, prefabs and localization), and loader round-trip verification (`VERIFIED`) |
 
+## Project characters and animations
+
+Select a project in Launcher and open **Character Studio**, or start
+`nane_character_studio.exe --project "D:\Projects\My Game" --animations --layout quad`.
+The project browser finds character packages and skinned humanoids under
+`assets`. It groups LODs with the primary asset. Use **+ New** to create a package,
+**Import .blend** for a saved Human Generator character, or choose a character from the list.
+
+**2 x 2** shows Orbit, Front, Side and Back at the same playhead. Drag with the
+right button in Orbit. Double-click a view to inspect that angle individually.
+In **Animations**, select a take in Properties and use the timeline to play or scrub.
+Adjust start, end, speed, looping and in-place playback. **Save as copy** writes a
+new take. **Import take...** previews SOMA NPZ or Nane animation files for saving.
+An imported animated FBX produces a new take immediately.
+
+To remove a clip from the current character's list, select it and click **Remove**
+below the list, or right-click its row and choose **Remove from list**. Click
+**Removed** beside the search box and select a clip to restore it. Studio saves
+the list in `removed_clips.json` in that character's motion folder. The animation
+files, prompts, shared game clips and Cascadeur exchanges stay on disk.
+
+### Local motion generation
+
+1. Enable **Kimodo**. Pick RP or SEED. Auto chooses the largest eligible CUDA GPU
+   with at least 17 GiB for all-GPU inference, or the CPU build of kimodo.cpp.
+2. Under **Model location & download**, use **Download** or browse to an existing
+   model. For kimodo.cpp v1.1 select the SOMA F32 GGUF. Keep
+   `Llama-3-Kimodo-Q8_0.gguf` and `tokenizer.gguf` beside it or in
+   `%LOCALAPPDATA%\Kimodo\75ed52d2\weights`. Downloads verify SHA-256 and reuse
+   existing files. RP and SEED share the encoder. A custom `KIMODO_HOME` replaces
+   the versioned root. Studio stores choices in
+   `%LOCALAPPDATA%\nane\CharacterStudio\kimodo.json`. If apps have separate
+   views of LocalAppData, Studio prefers an existing
+   `%USERPROFILE%\.nane\CharacterStudio\kimodo.json`. A sibling `weights` folder
+   is used for detection and downloads unless `KIMODO_HOME` is set.
+3. Enter a motion prompt, take name, frames, steps and seed. **Generate & play**
+   shows an animated activity bar, stage and elapsed time. **Cancel generation**
+   stops the worker. On success Studio plays the new take and saves its NPZ
+   and settings. **Reuse prompt and settings**
+   restores the parameters of a selected generation.
+
+The [NVIDIA runtime](https://research.nvidia.com/labs/sil/projects/kimodo/docs/getting_started/installation.html)
+supports RP v1, v1.1 and v1.2 and SEED v1 and v1.1. Before using Download, accept
+the Llama 3 access conditions on Hugging Face and sign in locally or set
+`HF_TOKEN`. Download prepares a private CUDA environment for the selected account.
+An existing native checkpoint can be selected through its own
+`Kimodo-SOMA-<RP|SEED>-<version>/config.yaml` after runtime setup.
+Credentials and model weights stay outside the project.
+
+### Blender, revisions and Cascadeur
+
+* Save the scene in Blender. Choose a rig if Studio finds several. Human Generator
+  armatures are fitted to SOMA-30 with their bound clothing. Existing SOMA rigs
+  retain their joint positions. Studio bakes an approximation of the material
+  colors, base textures and visible particle strands. Custom node graphs,
+  simulation and facial controls remain in Blender.
+* **Blender** opens the original scene. After saving in Blender, press **Update**
+  in Studio. The `.studio.json` sidecar points to a new model under
+  `_studio_versions`. **Undo update** restores the previous model. Both operations
+  keep the take library and compatible preview edits. **Relink...** changes the source.
+* **Cascadeur** exports the selected pose or clip and skin, then opens a separate
+  scene through Cascadeur's local MCP server. It creates `edit.fbx`, `edit.blend`,
+  `rest.json` and `edit.casc` in a fresh exchange directory. Save the scene in
+  Cascadeur to retain your edits. Activate the matching tab and choose **Pull edits**
+  to save a new Studio take. Choose a previous exchange and press **Reopen**
+  to continue it. Keep the skeleton names and rest data with the FBX.
+  **Export FBX** and **FBX...** support manual exchange.
+* Install Blender and Cascadeur in their Windows locations or set `BLENDER_EXE`
+  and `CASCADEUR_EXE`. Studio starts Blender in the background with auto-execution
+  disabled. If Cascadeur is already open, enable its local MCP server
+  (default port 8765, configurable with `CASCADEUR_MCP_PORT`).
+
+The project owns takes and exchanges in `characters/motion/{models,packages}`.
+The optional `art/characters/studio.json` manifest supplies an asset-relative
+`preferred` model and `sources` map from asset paths to Blender paths and rig names.
+Project-relative `takes` and `libraries` folders contain `takes.json` and SOMA
+NPZs. `key_arrays` lists packed key arrays with source path, key, fps and loop
+settings. `cascadeur` lists existing reference scenes. Studio reads these sources
+as data. Previewing or editing a take leaves game assets and runtime IK unchanged.
+
+## Face editor and video capture
+
+Open a project character and select **Face** next to **Character** and **Animations**.
+Use `--face` to start in that panel. Expand **Google face models / v4** and choose
+**Install all models** once. The package includes the CPU interpreter and video decoder.
+The installer downloads about 1.99 GB of pinned weights to
+`%USERPROFILE%\.nane\CharacterStudio\face-v4`. Set `NANE_FACE_HOME` to an absolute
+path for a different location. **Verify models** checks the files against SHA-256
+digests. After installation you can disconnect from the network. Images and videos
+are processed locally.
+
+1. On an editable `.nanechar.json` character, choose **New GNM head** for a neutral
+   starting shape or **From photo or video frame...** for a fitted head. Use one
+   well-lit frontal face in a JPEG, PNG, WebP, BMP or supported video. **Neutral at**
+   selects the video frame in seconds. Zero finds the first clear face near the start.
+   **Use photo colors** projects facial detail onto the skin. Lighting can affect
+   the result. The character supplies eye and hair colors and the hairstyle.
+2. Adjust **Head shape** in Properties. **Reset shape** clears the eleven manual
+   adjustments while keeping the fitted identity. **Save** stores a link to the
+   new head under `characters/heads`. Previously saved heads stay in place.
+3. Under **Facial animation from video** enter a take name, set **Neutral at** to
+   a relaxed frame, adjust **Intensity** and choose **Import video & play...**.
+   Supported containers are MP4, MOV, M4V, AVI, MKV and WebM. The codec must be
+   readable by the bundled FFmpeg decoder. H.264 MP4 is a good default. Use one
+   actor per shot, up to ten minutes and 18,000 samples. High frame rates are
+   sampled down. Short tracking gaps are interpolated and longer gaps fade to rest.
+4. **Animations** opens the saved take for playback, trimming and speed changes.
+   **Save as copy** preserves the original. On an editable character **Include in
+   Cook & Verify** controls export. Studio includes the initial capture by default.
+   **Save** persists the relative `face_takes` links and writes the selected
+   `Face / <take folder>` clips into the game model. Runtime playback needs no models
+   or Python. The take stores facial weights and timing only. Audio, head motion and
+   webcam input are outside this workflow.
+
+[GMR](https://huggingface.co/google/gmr-v4) estimates neutral identity from the face
+crop. [GNM](https://huggingface.co/google/gnm-v4) supplies geometry and OpenXR
+expression shapes. YuNet finds the face and [GLR Small](https://huggingface.co/google/glr-v4)
+returns 729 landmarks and their uncertainty. Studio separates camera motion, calibrates
+the neutral frame and fits expression weights and gaze to the visible skin and eye
+landmarks. The fit does not independently track the tongue. A Studio character without
+a GNM head previews and exports a reduced set of expressions on its facial bones.
+The saved take retains the full channels for later reuse with a GNM head.
+
+### Editing an existing GNM identity
+
+In **Face → Properties → GNM identity**, enter a **Seed** and press Enter or
+click **New seed**. **Seed blend** mixes the original shape at 0 with the seeded
+shape at 1. A small blend keeps the likeness close to the source. Each change
+starts from the original fit. Repeating a seed with the same blend and offsets
+reproduces the shape. Studio uses NumPy PCG64 to generate a bounded vector in
+GNM's identity basis. The character's body seed and facial performance stay separate.
+
+Expand **GNM coefficients** to adjust the 170 head, 3 eye and 80 dental coefficients.
+These are offsets on top of the blend. **Clear offsets** preserves the seed.
+**Original shape** resets both the variation and the offsets. The separate
+**Head shape** sliders still apply. Release the slider to rebuild the preview.
+**Save** or **Cook & Verify** publishes the current version together with its
+`gnm_identity.json` recipe. Other variations are temporary. Keep the recipe and
+portrait files together when moving the character.
+
+Open an older Studio-generated `characters/heads/<character>/gnm*/head.naneasset.json`
+in its project to edit it. Studio opens the linked character when available or creates
+an unsaved editable character for the portrait. The first edit recovers the original
+coefficients from the rest mesh and reuses its UV textures. This requires the
+original Studio topology. It uses no source video, portrait file or GMR inference.
+
+The MCP methods `setup_face_models`, `create_gnm_head` (optional `path`, `seed`,
+`photo_color` and `neutral_seconds`) and `import_face_video` (`path`, `name`,
+optional `neutral_seconds` and `gain`) run asynchronously. Poll `animation_state`
+until `busy` clears, then check `error`, `face_models` and `face_tracking`.
+Use `edit_gnm_identity` with `seed`, `blend`, a single `index` and `offset`, or
+`reset`. Read `gnm_identity` in `animation_state` after the preview finishes.
+
+## Save a character to the game
+
+**Ctrl+S**, **Save & update game** and MCP `save_character` update the character in the project. Scenes keep their model path. An already loaded scene may need a reload.
+
+* For a project `.nanechar.json`, Studio saves the editable document and verifies the generated model, materials and clips under `assets/characters/<slug>` in one transaction. **Cook & Verify** also publishes dialogue, voice files, localization and prefabs. Ordinary saves leave those files in place.
+* For a GNM replacement on an imported body, Studio updates the existing game `.naneasset.json` and records the editable revision beside it. Keep the adjacent `.studio.json` and `_studio_versions` folder with the asset. Either the original model path or the active revision's game path opens the editable character.
+* An ordinary headless CLI save updates the model too. `--dry-run` still writes nothing.
+
 ## Link a fitted GNM head to an editable character
 
 Open an ordinary `.nanechar.json` package and select **Character → Link GNM Head**. Choose a fitted GNM v4 portrait with the OpenXR NMR1 palette, Head and Chest joints and sibling material files. Save the package next to the project. Keep the source portrait and its dependencies in place. The package stores a relative `gnm_head` path. A project with `assets/hero.naneasset.json` and `characters/hero.nanechar.json` also opens the linked package when the selected portrait matches the saved reference.
 
-Anatomy controls deform the linked head on the native body. Wardrobe controls regenerate the clothes. Short Crop uses the portrait hair. For portraits with a ribbed shirt, **Knit collar** adds it to the jacket, coat or hoodie. The **Acting & Dialogue** workspace lists portrait takes alongside locomotion. Expand **OpenXR facial channels** to pin individual weights. Save persists the pins and Cook bakes them into exported clips. The original portrait is unchanged. Automatic LOD remapping is disabled for these models because the morph stream depends on original vertex order. Ordinary unlinked characters keep their regular LOD pipeline.
+Anatomy controls deform the linked head on the native body. Wardrobe controls regenerate the clothes. Short Crop uses the portrait hair. For portraits with a ribbed shirt, **Knit collar** adds it to the jacket, coat or hoodie. The **Acting & Dialogue** workspace lists portrait takes alongside locomotion. Expand **OpenXR facial channels** to pin individual weights. Save persists the pins and bakes them into exported clips. The original portrait is unchanged. Automatic LOD remapping is disabled for these models because the morph stream depends on original vertex order. Ordinary unlinked characters keep their regular LOD pipeline.
 
 The editor joins the head and body along a shared neck contour. For a two-view fit with stretched color under the chin, set `"gnm_two_view": true` in the package next to `gnm_head`. This rebuilds the underside of the chin from the portrait's skin detail during preview and cooking. Linking a different head resets the option.
+
+## Replace the head of an imported humanoid
+
+Open the original skinned character in the project's `assets` folder. In **Face → Replace head**, choose **New GNM head**, **From photo or video frame**, or **Use saved GNM head**. The last option reads a Studio `head.naneasset.json` with its sibling files. You can also start from **GNM identity → New seed**. The preview follows the selected body animation. Each edit starts with the same imported body and original identity fit.
+
+**Ctrl+S** saves a changed head under `_studio_versions/<character>/gnm*`. On first save, Studio keeps a copy of the original model and its dependencies so later edits always start with an intact neck. An older GNM revision can be published by saving once without refitting. Editing the identity retains the fitted materials and portrait maps. **Restore original head** previews the original body, including any Blender revision used before replacement. Save to restore it in the game. **Undo update** switches the game and Studio together.
+
+* `studio.naneasset.json` uses the original rig followed by 71 OpenXR control slots. The Face panel can record a take from a local video and pin individual expressions.
+* `game.naneasset.json` shares the geometry and retains the original bone count, bind transforms, vertex weights on clothes and embedded clips. The head follows the body animation. This version omits OpenXR expressions. **Copy game model path** copies the project model path after publication.
+
+The fitter expects an upright Y-up, +Z-facing humanoid in metres, Head and Neck joints, and a continuous neck section separate from clothing. The 256-slot palette leaves room for up to 185 original joints. Existing morph streams and external geometry LODs require the original body before fitting. Inline baked LODs keep their body sections and use the same GNM head across levels.
+
+For MCP, use `create_gnm_head` or `edit_gnm_identity` and poll `animation_state`. On success, `get_character_summary` exposes `rig_bones`, `gnm_head`, `studio_model` and `game_model`. Preview paths are temporary until `save_character`. Use `restore_original_head` to return to the imported head.
 
 ## Open a cooked character in the editor
 
 Use **File → Open or import**, **Ctrl+O**, or drop a skinned `.naneasset.json` onto the studio window. Keep its mesh, skeleton, animations, materials, textures and optional NMR1 file in the original asset tree. You can also launch directly with `nane_character_studio.exe --project C:\Game --character C:\Game\assets\actors\hero.naneasset.json --focus-face`. Use a NaneTools SDK with `load_model_with_morphs` and the NMR1 skinning shader.
 
-The editor shows the original geometry, material slots, clips and available morph controls. Right-drag to orbit, middle-drag to pan, use the wheel to zoom, **F** to frame the mesh and **G** to focus on the face. Select a clip, press **Space** or drag the timeline. Moving a morph slider pins its weight over the animation. Uncheck it to resume following the clip. **Save Pose** or **Ctrl+S** saves pins beside the model in `hero.nanepose.json`. The editor restores those pins on open. This leaves game assets unchanged. Procedural generation, sculpting, painting and cooking require the source `.nanechar.json` package. Separate performance voice tracks play in performance mode.
+The editor shows the original geometry, material slots, clips and available morph controls. Right-drag to orbit, middle-drag to pan, use the wheel to zoom, **F** to frame the mesh and **G** to focus on the face. Select a clip, press **Space** or drag the timeline. Moving a morph slider pins its weight over the animation. Uncheck it to resume following the clip. For imports without a GNM replacement, **Save pose** or **Ctrl+S** saves pins beside the model in `hero.nanepose.json`. The editor restores those pins on open. This leaves game assets unchanged. Procedural generation, sculpting, painting and cooking require the source `.nanechar.json` package. Separate performance voice tracks play in performance mode.
 
-With `--mcp-stdio`, call `load_character` with the model path, inspect `get_character_summary`, then call `set_morph` with a name and a weight between -1 and 1 (or null to release). `save_character` returns the pose path for imported models.
+With `--mcp-stdio`, call `load_character` with the model path, inspect `get_character_summary`, then call `set_morph` with a name and a weight between -1 and 1 (or null to release). `save_character` returns the pose or revision path and includes `game_model` when the model is published.
 
 ## Performance playback
 
@@ -55,7 +229,7 @@ scripts\run_character_studio_windows.cmd --project . --character lyra_vance
 
 Shortcuts in the GUI:
 - `1`–`4`: Switch workspace tab (`Anatomy & Groom`, `Wardrobe & Paint`, `Acting, Voice & Dialogue`, `Cook & Verify`)
-- `Ctrl+S`: Save `.nanechar.json`
+- `Ctrl+S` saves the editable character and updates the game model, or saves a pose on a morph-only import.
 - `Ctrl+Z` undoes the last brush gesture in the active sculpt or paint workspace. `Ctrl+Y` or `Ctrl+Shift+Z` redoes it. Clear is also reversible. The studio remembers 32 gestures per layer. On reopening a package each saved dab can be removed individually.
 - `Ctrl+N`: Create New Character modal
 - `F` frames the full body.
@@ -94,7 +268,7 @@ During a drag, gold dots follow the edited surface while the studio bakes the me
 
 These tiers are authoring choices stored in `body.detail_tier` and `body.base_model`. Preview and export share the same geometry and materials. Hair physics adds three bones on compatible hairstyles. The default cook uses the tier's native atlas size. An explicit resolution is capped at that tier's budget. Low uses a dedicated complexion atlas with broad skin color zones and a simplified iris. Medium uses the original complexion and iris maps. High adds registered scan relief, portrait pigmentation, a distinct iris response and an oral atlas. Low clothing bakes at up to 512, Medium at 1024 and High at 2048. Low scalp hair uses a shorter root-to-tip map and wider, softer highlights. The head uses UV-aligned complexion, lip and roughness detail with the recipe’s skin tone. The iris follows the eye color control. The studio light panels appear in reflections as the camera orbits. Cooked materials use the lighting in the destination scene.
 
-**Cook & Verify** loads the staged model, textures, audio, dialogue, localization and prefabs through the engine loaders before publishing them. A failed replacement restores the previous cooked outputs as a set. If the studio exits during publication, exporting the same character again first restores the previous set. Each character has its own writer lock. Its temporary files and recovery journal live beside the project's asset root. A multi-file update completes when the cook reports success. A failed preview cook keeps the previous model resident in the viewport.
+**Cook & Verify** loads the staged model, textures, audio, dialogue, localization and prefabs through the engine loaders before publishing them. A failed replacement restores the previous cooked outputs as a set. If the studio exits during publication, exporting the same character again first restores the previous set. Each character has its own writer lock. Its temporary files and recovery journal live beside the project or its asset root. A multi-file update completes when the cook reports success. A failed preview cook keeps the previous model resident in the viewport.
 
 ## Motion matching
 
@@ -203,6 +377,7 @@ can select coarse locks while keeping the portrait mesh at full detail.
 ## MCP Automation Server (`--mcp-stdio`)
 
 Pass `--mcp-stdio` to expose JSON-RPC 2.0 MCP tools on stdin/stdout (`serverInfo.name = "nane_character_studio"`), including:
+- `animation_state` returns `clips` and `removed_clips`. Pass an exact label as `name` to `preview_animation`, `remove_animation` or `restore_animation`.
 - Workspace & project management: `list_project_characters`, `load_character`, `new_character`, `set_workspace_tab`, `cook_character`, `get_character_summary`, `save_character`, `request_quit`
 - AI generators: `ai_generate_full_character`, `ai_generate_body`, `ai_generate_outfit`, `ai_generate_acting`
 - `edit_brush_history` takes `layer` (`sculpt` or `paint`) and `action` (`undo`, `redo` or `clear`). The result includes the sample count and availability of undo and redo.
@@ -211,14 +386,17 @@ Pass `--mcp-stdio` to expose JSON-RPC 2.0 MCP tools on stdin/stdout (`serverInfo
 
 The Windows x64 ZIP includes the runtime. Extract the entire archive and start `nane_character_studio.exe` or install it from Nain Launcher.
 
-Source builds require Visual Studio 2022 Desktop development with C++, CMake and the Release NaneTools SDK with [NMR1 morph support](https://github.com/nan-engine/nane/blob/ba7576242b5d8589c47b0519c61115bb8e03a407/docs/CHARACTER_MORPHS.md). Character Studio 0.1.3 uses [NaneTools 0.1.17](https://github.com/nan-engine/nane/releases/tag/0.1.17). With the matching engine checkout built in a sibling `nane` directory, run these commands from the Character Studio repository in a Windows command prompt.
+Source builds require Visual Studio 2022 Desktop development with C++, CMake and the Release NaneTools SDK with [NMR1 morph support](https://github.com/nan-engine/nane/blob/ba7576242b5d8589c47b0519c61115bb8e03a407/docs/CHARACTER_MORPHS.md). Character Studio 0.1.4 uses [NaneTools 0.1.18](https://github.com/nan-engine/nane/releases/tag/0.1.18). With the matching engine checkout built in a sibling `nane` directory, run these commands from the Character Studio repository in a Windows command prompt.
 
 ```cmd
-cmake --install ..\nane\build\windows-release --component NaneTools --prefix "%LOCALAPPDATA%\nane\SDK\0.1.17\windows-release"
-set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\0.1.17\windows-release\cmake"
+cmake --install ..\nane\build\windows-release --component NaneTools --prefix "%LOCALAPPDATA%\nane\SDK\0.1.18\windows-release"
+set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\0.1.18\windows-release\cmake"
 scripts\build_windows.cmd
 ```
 
 The application and its private runtime are in `build\windows-release\bin`.
+
+On a Windows machine with Vulkan, run `python -B tests\animation_library.py build\windows-release\bin\nane_character_studio.exe`
+to check removal, reopening and restoration on a temporary copy of a bundled character.
 
 To distribute a tagged build, put the application EXE, DLLs, resource directories and licenses at the root of `nane-character-windows-x64.zip` and attach it to the matching GitHub Release.

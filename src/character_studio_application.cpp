@@ -242,7 +242,7 @@ void CharacterStudioApplication::on_frame_tick(
         f.smile = act.default_smile;
         f.brow_raise = act.default_brow_raise;
         f.frown = act.default_frown;
-        if (!act.default_idle_clip.empty()) {
+        if (!act.default_idle_clip.empty() && !shell.clip_removed(act.default_idle_clip)) {
             shell.set_preview_clip(act.default_idle_clip);
         }
         sync_facial_from_package_requested_ = false;
@@ -598,17 +598,7 @@ void CharacterStudioApplication::draw_anatomy_right(
     };
     if (!ImGui::BeginTabBar("##properties")) return;
     if (ImGui::BeginTabItem("Face")) {
-        edit("Head Scale", &pkg.body.face.head_scale, 0.75F, 1.30F);
-        edit("Jaw Width", &pkg.body.face.jaw_width);
-        edit("Chin Length", &pkg.body.face.chin_length);
-        edit("Cheekbones", &pkg.body.face.cheekbone_prominence);
-        edit("Brow Ridge", &pkg.body.face.brow_ridge);
-        edit("Nose Length", &pkg.body.face.nose_length);
-        edit("Nose Width", &pkg.body.face.nose_width);
-        edit("Eye Size", &pkg.body.face.eye_size);
-        edit("Eye Spacing", &pkg.body.face.eye_spacing);
-        edit("Mouth Width", &pkg.body.face.mouth_width);
-        edit("Lip Fullness", &pkg.body.face.lip_fullness);
+        draw_head_sliders(pkg.body.face, actions);
         ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("Skin & eyes")) {
@@ -1090,6 +1080,7 @@ void CharacterStudioApplication::draw_acting_left(
     const auto& clips = shell.preview_clips();
     if (ImGui::BeginChild("##ClipList", ImVec2(-1.0F, 165.0F), ImGuiChildFlags_Borders)) {
         for (const AnimationClip& clip : clips) {
+            if (shell.clip_removed(clip.name)) continue;
             const bool selected = (clip.name == shell.preview_clip());
             if (ImGui::Selectable(clip.name.c_str(), selected)) {
                 shell.set_preview_clip(clip.name);
@@ -1914,15 +1905,17 @@ int CharacterStudioApplication::run_cli(const CharacterStudioCliArgs& args) {
     }
 
     const auto wav_out = args.find_option("export-wav");
-    bool saved_pkg = false;
-    if (mutated || (!do_cook && !wav_out)) {
-        if (!save_character_package_file(pkg_path, pkg, err)) {
+    const bool saved_pkg = mutated || (!do_cook && !wav_out);
+    CharacterCookReport saved_model;
+    if (saved_pkg && !do_cook) {
+        if (!save_character_to_project(pkg_path, pkg, args.project_directory,
+                                       CharacterCookOptions::model_only(), saved_model, err)) {
             std::cerr << "nane_character_studio: save failed: " << err << "\n";
             return 1;
         }
-        saved_pkg = true;
         if (!json_out) {
             std::cout << "Saved character package: " << pkg_path.generic_string() << "\n";
+            std::cout << "Updated game model: " << saved_model.model_asset_relative.generic_string() << "\n";
         }
     }
 
@@ -1970,8 +1963,8 @@ int CharacterStudioApplication::run_cli(const CharacterStudioCliArgs& args) {
         opts.verify_before_publish = verify;
 
         CharacterCookReport report{};
-        if (!cook_character_package_to_project(
-                pkg, args.project_directory, opts, report, err)) {
+        if (!(saved_pkg ? save_character_to_project(pkg_path, pkg, args.project_directory, opts, report, err) :
+                          cook_character_package_to_project(pkg, args.project_directory, opts, report, err))) {
             std::cerr << "nane_character_studio: cook failed: " << err << "\n";
             return 1;
         }
@@ -2012,7 +2005,8 @@ int CharacterStudioApplication::run_cli(const CharacterStudioCliArgs& args) {
         std::cout << Json{
             {"status", "ok"},
             {"saved", saved_pkg},
-            {"cooked", false},
+            {"cooked", saved_pkg},
+            {"model_asset", saved_model.model_asset_relative.generic_string()},
             {"slug", pkg.identity.slug},
             {"package_path", pkg_path.generic_string()},
         }.dump(2) << "\n";

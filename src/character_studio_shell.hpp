@@ -4,6 +4,7 @@
 #include "character_ai_bridge.hpp"
 #include "character_hair_motion.hpp"
 #include "imported_character.hpp"
+#include "studio_motion.hpp"
 #include "character_surface_picker.hpp"
 #include <nane/ui_kit.hpp>
 #include "fly_camera.hpp"
@@ -67,6 +68,8 @@ struct CharacterStudioCliArgs {
     CharacterStudioWorkspace initial_workspace = CharacterStudioWorkspace::anatomy_groom;
     bool cli_mode = false;
     bool mcp_stdio = false;
+    bool open_project = false;
+    bool explicit_character = false;
     bool cook_after_cli = false;
     bool help_requested = false;
     bool focus_face = false;
@@ -172,6 +175,7 @@ public:
 };
 
 class CharacterStudioShell final {
+    friend struct StudioMotion;
 public:
     CharacterStudioShell() = default;
     ~CharacterStudioShell();
@@ -199,6 +203,9 @@ public:
     }
     [[nodiscard]] const std::vector<AnimationClip>& preview_clips() const noexcept {
         return preview_clips_;
+    }
+    [[nodiscard]] bool clip_removed(std::string_view name) const {
+        return motion_.removed.contains(name);
     }
     [[nodiscard]] const std::filesystem::path& project_directory() const noexcept {
         return project_directory_;
@@ -446,6 +453,15 @@ private:
     std::uint64_t known_viewport_generation_ = 0U;
 
     std::filesystem::path project_directory_{};
+    StudioMotion motion_{};
+    ScopedTempPreviewDir motion_dir_{};
+    ScopedTempPreviewDir gnm_edit_dir_{};
+    bool four_views_{};
+    std::array<SceneNodeId, 3> more_views_{};
+    void sync_views();
+    void set_four_views(bool enabled);
+    void draw_four_views(ImVec2 min, ImVec2 max);
+    void render_four_views();
     std::filesystem::path character_path_{};
     std::vector<DiscoveredCharacterEntry> project_characters_{};
     ScopedTempPreviewDir preview_temp_dir_{};
@@ -510,6 +526,7 @@ private:
     SceneDocument preview_scene_{};
     SceneNodeId preview_node_id_{};
     SceneNodeId studio_light_rig_{};
+    std::array<SceneNodeId,3> studio_lights_{};
     std::string preview_model_rel_{};
     std::uint64_t submitted_scene_revision_ = 0U;
     std::vector<SceneGpuInstance> scene_instances_{};

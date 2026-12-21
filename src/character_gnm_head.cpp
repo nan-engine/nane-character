@@ -577,4 +577,109 @@ void apply_gnm_expression(const CookedSkeletonAsset& skeleton,
     recompute_skeleton_pose_matrices(skeleton, pose);
 }
 
+bool read_face_take(const std::filesystem::path& file, AnimationClip& output, std::string& error) {
+    AnimationClip clip;
+    if (!load_cooked_anim_file(file, clip, error, 32ULL << 20)) return false;
+    if (clip.duration_seconds <= 0 || clip.duration_seconds > 600 || clip.tracks.empty() ||
+        clip.tracks.size() > 71 || !clip.events.empty()) {
+        error = "Invalid face take duration or track count.";
+        return false;
+    }
+    const auto& times = clip.tracks.front().translations;
+    std::set<std::string_view> names;
+    for (auto& track : clip.tracks) {
+        track.bone_index = -1;
+        if (!names.insert(track.bone_name).second || !track.scales.empty() ||
+            !track.bone_name.starts_with("morph:")) {
+            error = "Incompatible facial track: " + track.bone_name;
+            return false;
+        }
+        if (!track.rotations.empty() || times.size() < 2 || times.size() > 18002 ||
+            track.translations.size() != times.size() || times.front().time != 0.F ||
+            times.back().time != clip.duration_seconds) {
+            error = "Expected synchronized facial weight keys.";
+            return false;
+        }
+        for (std::size_t i = 0; i < times.size(); ++i) {
+            const auto& k = track.translations[i];
+            if (k.time != times[i].time || (i && k.time <= times[i-1].time) ||
+                !(std::abs(k.value.x) <= 1.F) || k.value.y || k.value.z) {
+                error = "Invalid facial weight or timestamp.";
+                return false;
+            }
+        }
+    }
+    if (!names.contains("morph:jaw_drop")) {
+        error = "Missing OpenXR jaw channel.";
+        return false;
+    }
+    output = std::move(clip);
+    return true;
+}
+
+bool bind_face_take(const CookedSkeletonAsset& skeleton, AnimationClip& clip, std::string& error) {
+    if (clip.tracks.empty() || std::ranges::any_of(clip.tracks, [&](const auto& track) {
+            return !track.bone_name.starts_with("morph:") || track.translations.size() < 2 ||
+                   track.translations.size() != clip.tracks.front().translations.size();
+        })) {
+        error = "Expected synchronized facial weight keys.";
+        return false;
+    }
+    if (skeleton.find_bone_index("morph:jaw_drop") >= 0) {
+        for (auto& track : clip.tracks) {
+            track.bone_index = skeleton.find_bone_index(track.bone_name);
+            if (track.bone_index < 0) {
+                error = "Missing OpenXR channel " + track.bone_name;
+                return false;
+            }
+        }
+        return true;
+    }
+    // Keep the original OpenXR take on disk. A Studio package can switch
+    // between its native mini-rig and a fitted GNM head without re-tracking.
+    const bool portrait = skeleton.bones.size() >= character_high_bone_count &&
+                          skeleton.bones[50].name == "Eyelid_Lower_L";
+    const auto end = portrait ? character_high_bone_count : character_total_bone_count;
+    if (skeleton.bones.size() < end || skeleton.bones[38].name != "Jaw" ||
+        skeleton.bones[49].name != "Brow_Center") {
+        error = "Choose a Studio character or a GNM OpenXR head.";
+        return false;
+    }
+    const auto& times = clip.tracks.front().translations;
+    std::vector<BoneAnimationTrack> tracks;
+    for (auto i = character_body_bone_count; i < end; ++i) {
+        auto& track = tracks.emplace_back();
+        track.bone_index = static_cast<int>(i);
+        track.bone_name = skeleton.bones[i].name;
+        track.translations.reserve(times.size());
+        track.rotations.reserve(times.size());
+    }
+    SkeletonPose pose;
+    for (std::size_t i = 0; i < times.size(); ++i) {
+        FacialPreviewParams f{};
+        for (const auto& track : clip.tracks) {
+            const auto key = std::string_view(track.bone_name).substr(6);
+            const float value = track.translations[i].value.x;
+            if (key == "jaw_drop") f.jaw_open = value;
+            else if (key.starts_with("lip_corner_puller_")) f.smile += .5F * value;
+            else if (key.starts_with("lip_corner_depressor_")) f.frown += .5F * value;
+            else if (key.starts_with("outer_brow_raiser_")) f.brow_raise += .5F * value;
+            else if (key.starts_with("eyes_closed_")) f.eye_blink += .5F * value;
+            else if (key.starts_with("lip_pucker_")) f.lip_round += .5F * value;
+            else if (key.starts_with("lip_stretcher_")) f.lip_wide += .5F * value;
+            else if (key.starts_with("upper_lip_raiser_")) f.upper_lip_raise += .5F * value;
+            else if (key == "lookX") f.eye_look.x = value * 2.8F;
+            else if (key == "lookY") f.eye_look.y = value * 4.F;
+        }
+        set_bind_pose(skeleton, pose);
+        apply_facial_preview_pose(skeleton, f, pose);
+        for (auto& track : tracks) {
+            const auto& local = pose.local[static_cast<std::size_t>(track.bone_index)];
+            track.translations.push_back({times[i].time, local.translation});
+            track.rotations.push_back({times[i].time, local.rotation});
+        }
+    }
+    clip.tracks = std::move(tracks);
+    return true;
+}
 } // namespace nane

@@ -1,0 +1,207 @@
+"""One isolated Studio job per working directory. No code is loaded from the project."""
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import kimodo_runtime as runtime
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+import numpy as np
+
+SOMA = json.loads((HERE / 'soma30.json').read_text())
+LEGACY = ['hips', 'chest', 'head', 'L_shoulder', 'L_elbow', 'L_hand', 'R_shoulder', 'R_elbow',
+          'R_hand', 'L_hip', 'L_knee', 'L_foot', 'R_hip', 'R_knee', 'R_foot']
+STUDIO = {'Hips': 'Pelvis', 'Spine1': 'Spine_01', 'Spine2': 'Spine_02', 'Chest': 'Spine_03',
+          'Neck1': 'Neck', 'Head': 'Head', 'Jaw': 'Jaw'}
+for side, suffix in [('Left', '_L'), ('Right', '_R')]:
+    for a, b in [('Shoulder', 'Clavicle'), ('Arm', 'UpperArm'), ('ForeArm', 'Forearm'),
+                 ('Hand', 'Hand'), ('Leg', 'Thigh'), ('Shin', 'Shin'), ('Foot', 'Foot'), ('ToeBase', 'Toe')]:
+        STUDIO[side + a] = b + suffix
+
+
+def product(q, r):
+    v = q[..., :3] * r[..., 3:] + r[..., :3] * q[..., 3:] + np.cross(q[..., :3], r[..., :3])
+    w = q[..., 3] * r[..., 3] - (q[..., :3] * r[..., :3]).sum(-1)
+    return np.concatenate([v, w[..., None]], axis=-1)
+
+
+def normalize(q):
+    norm = np.linalg.norm(q, axis=-1, keepdims=True)
+    if not np.isfinite(norm).all() or norm.min() < 1e-6:
+        raise ValueError('Invalid joint rotation')
+    return q / norm
+
+
+def retarget(job, p, q, baked):
+    """Convert absolute joint orientations between the T and lowered-arm bind spaces."""
+    bones = job['bones']
+    names = [b['name'] for b in bones]
+    soma = names[:30] == SOMA['names'] and [b['parent'] for b in bones[:30]] == SOMA['parent']
+    legacy = names == LEGACY and [b['parent'] for b in bones] == [-1,0,1,1,3,4,1,6,7,0,9,10,0,12,13]
+    if not (soma or legacy) and not all(n in names for n in ('Pelvis', 'UpperArm_L', 'UpperArm_R', 'Foot_L', 'Foot_R')):
+        raise ValueError('Choose a SOMA-30 or Studio character for this take.')
+    if not 2 <= len(p) <= 18000 or p.shape != (len(p), 3) or q.shape != (len(p), 30, 4) or not np.isfinite(p).all():
+        raise ValueError('Expected a finite SOMA-30 motion')
+    q = normalize(q)
+    lowered = legacy or (soma and abs(bones[12]['offset'][1]) > abs(bones[12]['offset'][0]))
+    if lowered != baked:
+        correction = np.zeros((30, 4))
+        correction[:, 3] = 1
+        for arm, sign in [(11, 1), (17, -1)]:
+            angle = sign * (1 if lowered else -1) * np.pi / 4
+            correction[arm:arm+5] = (0, 0, np.sin(angle), np.cos(angle))
+        parent = correction[np.maximum(SOMA['parent'], 0)]
+        q = product(product(parent * [-1, -1, -1, 1], q), correction)
+    hip = 0 if soma or legacy else names.index('Pelvis')
+    p[:, 1] += bones[hip]['offset'][1] - (0.95 if baked else 1.04)
+    if soma or legacy:
+        if legacy:
+            # Fold the rotations of missing spine, neck and clavicle joints into their children.
+            for i, j in ((2, 1), (3, 2), (5, 4), (6, 5), (11, 10), (17, 16)):
+                q[:, i] = product(q[:, j], q[:, i])
+            return names, p, q[:, [0,3,6,11,12,13,17,18,19,22,23,24,26,27,28]]
+        return names[:30], p, q
+    q[:, 6] = product(q[:, 5], q[:, 6])
+    index = [i for i, key in enumerate(SOMA['names']) if STUDIO.get(key) in names]
+    return [STUDIO[SOMA['names'][i]] for i in index], p, q[:, index]
+
+
+def write_clip(name, names, fps, translations, rotations, loop=True):
+    if not 1 <= fps <= 480 or not 2 <= len(rotations) <= 18000 or not np.isfinite(translations).all():
+        raise ValueError('Invalid clip length, translation or sample rate')
+    times = np.arange(len(rotations)) / fps
+    rotations = normalize(rotations)
+
+    def string(f, s):
+        data = s.encode()
+        f.write(struct.pack('<I', len(data)) + data)
+
+    with open('take.naneanim', 'wb') as f:
+        f.write(struct.pack('<8sIffIIII', b'VCRANIM\0', 1, times[-1], fps, loop, len(names), 0, 0))
+        string(f, name)
+        for i, bone in enumerate(names):
+            string(f, bone)
+            pos = translations.ndim == 3 or i == 0
+            f.write(struct.pack('<iIII', -1, len(times) if pos else 0, len(times), 0))
+            if pos:
+                xyz = translations if translations.ndim == 2 else translations[:, i]
+                np.column_stack([times, xyz]).astype('<f4').tofile(f)
+            np.column_stack([times, rotations[:, i]]).astype('<f4').tofile(f)
+
+
+def read_keys(path, name):
+    if path.stat().st_size > 16 << 20 or not re.fullmatch('[a-zA-Z0-9_]+', name):
+        raise ValueError('Invalid key array')
+    # Parse data only, never import or execute project scripts.
+    text = path.read_text(encoding='utf8')
+    start = text.index('Key ' + name + '[]={')
+    block = text[start:text.index('};', start)]
+    rows = re.findall(r'\{\{([-\d,]+)\},\{([-\d,]+)\}\}', block)
+    if not 2 <= len(rows) <= 18000:
+        raise ValueError('Invalid key count')
+    keys = np.array([np.fromstring(a + ',' + b, sep=',') for a, b in rows])
+    if keys.shape[1] != 123 or np.abs(keys).max() > 32768:
+        raise ValueError('Invalid packed SOMA data')
+    return keys[:, :3] / 1000., keys[:, 3:].reshape(-1, 30, 4) / 32767.
+
+
+def read_take(path):
+    with zipfile.ZipFile(path) as f:
+        if sum(i.file_size for i in f.infolist()) > 64 << 20:
+            raise ValueError('Motion archive too large')
+    with np.load(path, allow_pickle=False) as data:
+        return data['root_positions'].astype(float), data['local_rotations_xyzw'].astype(float)
+
+
+def blender(job):
+    exe = os.environ.get('BLENDER_EXE')
+    if not exe:
+        root = Path(os.environ['ProgramFiles']) / 'Blender Foundation'
+        versions = sorted(root.glob('Blender */blender.exe'))
+        if not versions:
+            raise FileNotFoundError('Install Blender or set BLENDER_EXE to blender.exe')
+        exe = versions[-1]
+    args = [exe, '-b', '--factory-startup', '-t', '4', '--disable-autoexec']
+    if job['action'] == 'blend':
+        args.append(str(Path(job['source']).resolve()))
+    runtime.progress('Running Blender in the background')
+    runtime.run_command([*args, '--python-exit-code', '1', '-P', HERE / 'blender_bridge.py',
+                         '--', Path('request.json').resolve()])
+    if job['action'] == 'return':
+        with np.load('return.npz', allow_pickle=False) as data:
+            write_clip(job['name'], data['names'].tolist(), float(data['fps']), data['t'], data['q'],bool(data['loop']))
+
+
+def run(job):
+    action = job['action']
+    if action == 'face_setup':
+        from face_models import install
+        return install()
+    if action in ('face_head', 'face_identity'):
+        if job.get('body'):
+            from face_graft import build
+            return build(job)
+        from face_portrait import create
+        return create(job)
+    if action == 'face_video':
+        from face_video import animate
+        return animate(job)
+    if action in ('open_scene','pull'):
+        from cascadeur_bridge import exchange
+        runtime.progress('Waiting for Cascadeur. Pause playback and close dialogs.')
+        target = exchange(job['source'], pull=action=='pull')
+        if action == 'open_scene':
+            return {'scene': str(target)}
+        import shutil
+        rest = Path(job['source']).with_name('rest.json')
+        if rest.is_file():
+            shutil.copyfile(rest,'rest.json')
+        job.update(action='return',source=str(target))
+        # Blender reads the on-disk request. It must open the newly exported scene.
+        Path('request.json').write_text(json.dumps(job), encoding='utf8')
+        blender(job)
+        return {}
+    if action in ('generate', 'install'):
+        tag = job['model']
+        if tag not in runtime.CPP or job['version'] not in (['v1', 'v1.1', 'v1.2'] if tag == 'rp' else ['v1', 'v1.1']):
+            raise ValueError('Unsupported model')
+        if job['backend'] == 'cpp' and job['version'] != 'v1.1':
+            raise ValueError('The bundled kimodo.cpp supports v1.1')
+        if action == 'install':
+            path = runtime.install_cpp(tag, job.get('weights_dir')) if job['backend'] == 'cpp' else runtime.native(job, True)
+            return {'model_path': str(path)}
+        if not job['prompt'].strip() or not 30 <= job['frames'] <= 300 or not 1 <= job['steps'] <= 200:
+            raise ValueError('Enter a prompt, 30-300 frames and 1-200 steps.')
+        if job['backend'] == 'cpp':
+            p, q = runtime.run_cpp(job)
+            np.savez_compressed('source.npz', root_positions=p, local_rotations_xyzw=q)
+        else:
+            runtime.native(job, False)
+            p, q = read_take('source.npz')
+    elif action in ('blend', 'export', 'return'):
+        blender(job)
+        return {}
+    elif action == 'keys':
+        p, q = read_keys(Path(job['source']), job['key'])
+    elif action == 'npz':
+        p, q = read_take(job['source'])
+    else:
+        raise ValueError('Unknown motion job')
+    if action == 'generate':
+        runtime.progress('Preparing character preview')
+    names, p, q = retarget(job, p, q, action == 'keys')
+    write_clip(job['name'], names, job.get('fps', 30), p, q, job.get('loop', True))
+    return {}
+
+
+if __name__ == '__main__':
+    try:
+        result = run(json.loads(Path('request.json').read_text(encoding='utf8')))
+    except Exception as error:
+        result = {'error': str(error) or type(error).__name__}
+    Path('result.json').write_text(json.dumps(result), encoding='utf8')

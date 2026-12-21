@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(character_studio VERSION 0.1.3 LANGUAGES C CXX)
+project(character_studio VERSION 0.1.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ if(NOT NaneUiKit_FOUND)
     find_package(NaneUiKit 1.1 CONFIG REQUIRED NO_DEFAULT_PATH)
 endif()
 include(CTest)
+include(cmake/CharacterMotion.cmake)
 
 add_library(character_studio_authoring STATIC
     src/character_ai_bridge.cpp
@@ -28,6 +29,7 @@ add_library(character_studio_authoring STATIC
     src/character_blender_hair.cpp
     src/character_package.cpp
     src/imported_character.cpp
+    src/imported_publication.cpp
     src/character_paint_projection.cpp
     src/character_strand_groom.cpp
     src/character_surface_picker.cpp
@@ -44,17 +46,21 @@ add_executable(nane_character_studio
     src/character_studio_main.cpp
     src/character_performance.cpp
     src/character_studio_shell.cpp
+    src/studio_motion.cpp
+    src/studio_views.cpp
     resources/nane_character_studio.rc
 )
 target_link_libraries(nane_character_studio PRIVATE nane::ui_kit character_studio_authoring nane::studio)
 if(WIN32)
-    target_link_libraries(nane_character_studio PRIVATE comdlg32)
+    target_link_libraries(nane_character_studio PRIVATE comdlg32 dxgi shell32)
 endif()
 # A newer local kit must take precedence over any compatibility headers in the SDK.
 target_include_directories(nane_character_studio BEFORE PRIVATE "${NaneUiKit_DIR}/include")
 nane_configure_host(nane_character_studio)
 
 add_custom_target(character_studio_assets
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/motion" "${worker_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/assets" "${CMAKE_BINARY_DIR}/bin/character_studio"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
@@ -63,6 +69,9 @@ add_custom_target(character_studio_assets
         "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES" "${CMAKE_BINARY_DIR}/bin/character_studio/LICENSES"
     VERBATIM)
 add_dependencies(nane_character_studio character_studio_assets nane_runtime_assets)
+if(TARGET kimodo)
+    add_dependencies(nane_character_studio kimodo)
+endif()
 
 if(BUILD_TESTING)
     add_executable(nane_character_suite_tests tests/character_suite_tests.cpp)
@@ -71,4 +80,10 @@ if(BUILD_TESTING)
     nane_apply_cxx_warning_flags(nane_character_suite_tests)
     add_dependencies(nane_character_suite_tests nane_character_studio)
     add_test(NAME nane_character_suite_tests COMMAND nane_character_suite_tests)
+    add_test(NAME nane_character_motion_tests
+        COMMAND "${worker_dir}/python/python.exe" -I -B -X utf8
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/motion_workflow.py" "${worker_dir}")
+    add_test(NAME nane_character_face_tests
+        COMMAND "${worker_dir}/python/python.exe" -I -B -X utf8
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/face_workflow.py" "${worker_dir}")
 endif()

@@ -1,6 +1,8 @@
 #include "character_ai_bridge.hpp"
+#include "character_gnm_head.hpp"
 #include "character_package.hpp"
 #include "imported_character.hpp"
+#include "imported_publication.hpp"
 #include "character_hair_motion.hpp"
 #include "motion_matching.hpp"
 #include "character_paint_projection.hpp"
@@ -485,6 +487,8 @@ bool test_clips_facial_rig_and_bilingual_voice_synth() {
         ScopedTempDir tmp("studio_head_link");
         const auto package_path = tmp.dir / "characters/actor.nanechar.json";
         pkg.gnm_head = tmp.dir / "assets/actor.naneasset.json";
+        const auto face_take = tmp.dir / "characters/motion/smile/take.naneanim";
+        pkg.face_takes.push_back(face_take);
         pkg.gnm_knit_collar = false;
         pkg.gnm_two_view = true;
         pkg.morph_controls = {{slot, "jaw_drop", "Jaw", .37F, true},
@@ -494,9 +498,33 @@ bool test_clips_facial_rig_and_bilingual_voice_synth() {
         NANE_EXPECT(nane::save_character_package_file(package_path, pkg, error) &&
                     nane::load_character_package_file(package_path, restored, error), error);
         NANE_EXPECT(restored.gnm_head.lexically_normal() == pkg.gnm_head.lexically_normal() &&
+                    restored.face_takes == pkg.face_takes &&
                     !restored.gnm_knit_collar && restored.gnm_two_view && restored.morph_controls.size() == 1 &&
                     restored.morph_controls[0].name == "jaw_drop" &&
                     restored.morph_controls[0].value == .37F, "Character lost its linked head or saved transient weights");
+        nane::AnimationClip capture;
+        capture.name = "smile";
+        capture.duration_seconds = 1.F;
+        capture.ticks_per_second = 30.F;
+        for (const auto* name : {"morph:jaw_drop", "morph:lip_corner_puller_l"}) {
+            auto& track = capture.tracks.emplace_back();
+            track.bone_name = name;
+            track.bone_index = -1;
+            track.translations = {{0.F, glm::vec3(0.F)}, {1.F, glm::vec3(.8F, 0.F, 0.F)}};
+        }
+        std::filesystem::create_directories(face_take.parent_path());
+        nane::AnimationClip bound;
+        NANE_EXPECT(nane::write_cooked_anim_file(face_take, capture, error) &&
+                    nane::read_face_take(face_take, bound, error) && nane::bind_face_take(extended, bound, error), error);
+        NANE_EXPECT(bound.tracks[0].bone_index == static_cast<int>(slot) &&
+                    bound.tracks[1].translations.back().value.x == .8F, "OpenXR take lost channel binding");
+        NANE_EXPECT(nane::read_face_take(face_take, bound, error) && nane::bind_face_take(mesh.skeleton, bound, error), error);
+        NANE_EXPECT(bound.tracks.front().bone_name == "Jaw" && bound.tracks.front().rotations.size() == 2 &&
+                    glm::length(bound.tracks.front().rotations[0].value - bound.tracks.front().rotations[1].value) > .01F,
+                    "OpenXR take did not animate the Studio jaw");
+        capture.tracks.back().translations.back().time = .75F;
+        NANE_EXPECT(nane::write_cooked_anim_file(face_take, capture, error) &&
+                    !nane::read_face_take(face_take, bound, error), "Accepted desynchronized face channels");
     }
 
     // Bilingual EN + RU formant synthesis
@@ -651,6 +679,68 @@ bool test_offline_ai_and_full_cook_roundtrip() {
     NANE_EXPECT(failed.model_asset_relative.empty() && nane::load_character_package_file(source, restored, err) &&
         restored.identity.display_name == original_name && nane::verify_cooked_character_outputs(project_dir, report, err),
         "A failed sidecar update must restore the complete previous character.");
+
+    namespace fs = std::filesystem;
+    const auto editable = project_dir/"characters/cyrus.nanechar.json";
+    const auto extra = model_path.parent_path()/"authored.txt";
+    std::ofstream(extra) << "keep";
+    auto save = nane::CharacterCookOptions::model_only();
+    save.texture_resolution = 128U;
+    nane::CharacterCookReport updated;
+    NANE_EXPECT(nane::save_character_to_project(editable, pkg, project_dir, save, updated, err), err);
+    NANE_EXPECT(updated.model_asset_relative == report.model_asset_relative &&
+                updated.animation_clips_relative == report.animation_clips_relative &&
+                updated.dialogue_relative.empty() && updated.audio_assets_relative.empty() &&
+                updated.npc_prefab_relative.empty() && fs::exists(extra) &&
+                nane::load_character_package_file(source, restored, err) &&
+                restored.identity.display_name == pkg.identity.display_name &&
+                nane::verify_cooked_character_outputs(project_dir, updated, err),
+                "Save must refresh the playable model and retain unrelated authoring files.");
+    std::ifstream lock_document(editable);
+    pkg.identity.display_name = "Unpublished";
+    NANE_EXPECT(lock_document.is_open() &&
+                !nane::save_character_to_project(editable, pkg, project_dir, save, failed, err),
+                "A locked document must reject the complete save.");
+    lock_document.close();
+    for (const auto& file : {editable,source}) {
+        NANE_EXPECT(nane::load_character_package_file(file, restored, err) &&
+                    restored.identity.display_name == "Revised character",
+                    "Failed save must roll back both source and model snapshot.");
+    }
+
+    // Exercise a different project's imported character with embedded clips,
+    // nested materials and texture paths. Use the runtime loader at the scene path.
+    const auto assets = tmp.dir/"other/assets";
+    const auto live = assets/"cast/cyrus.naneasset.json";
+    const auto revision = live.parent_path()/"_studio_versions/cyrus/revision";
+    fs::create_directories(assets);
+    fs::copy(nane::extended_windows_path(model_path.parent_path()),live.parent_path(),fs::copy_options::recursive);
+    fs::create_directories(revision.parent_path());
+    fs::copy(nane::extended_windows_path(model_path.parent_path()),revision,fs::copy_options::recursive);
+    const auto before = Json::parse(std::ifstream(live));
+    const Json empty = Json::object();
+    Json profile = {{"active","_studio_versions/cyrus/revision/cyrus.naneasset.json"},
+                    {"history",Json::array({""})}};
+    nane::publish_imported_model(assets,live,empty,profile);
+    const auto published = Json::parse(std::ifstream(live));
+    const auto loaded = nane::load_cooked_model_asset(assets,"cast/cyrus.naneasset.json");
+    NANE_EXPECT(loaded && loaded.value().animations.size() == updated.animation_clips_relative.size() &&
+                published.at("mesh") != before.at("mesh") &&
+                profile["history"][0] == profile["original_model"] &&
+                fs::exists(live.parent_path()/profile.at("original_model").get<std::string>()),
+                "The same scene path must resolve the new model, clips and reversible source.");
+    auto undo = profile;
+    undo["active"] = profile["original_model"];
+    std::ifstream lock_profile(live.parent_path()/"cyrus.studio.json");
+    bool rejected = false;
+    try { nane::publish_imported_model(assets,live,profile,undo); }
+    catch (const std::exception&) { rejected = true; }
+    NANE_EXPECT(lock_profile.is_open() && rejected && Json::parse(std::ifstream(live)) == published,
+                "A locked profile must never leave a different model active in game.");
+    lock_profile.close();
+    nane::publish_imported_model(assets,live,profile,undo);
+    NANE_EXPECT(Json::parse(std::ifstream(live)) == before && fs::exists(live.parent_path()/"authored.txt"),
+                "Restoring a character must restore the original scene asset and preserve siblings.");
     return true;
 }
 
@@ -3088,7 +3178,10 @@ int main() {
     if (!test_clips_facial_rig_and_bilingual_voice_synth()) {
         return 3;
     }
-    if (!test_offline_ai_and_full_cook_roundtrip()) {
+    try {
+        if (!test_offline_ai_and_full_cook_roundtrip()) return 4;
+    } catch (const std::exception& e) {
+        std::cerr << "Studio publication failed: " << e.what() << '\n';
         return 4;
     }
     if (!test_female_and_male_templates_morphs_and_ai()) {

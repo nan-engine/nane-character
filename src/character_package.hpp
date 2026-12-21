@@ -356,6 +356,8 @@ struct CharacterPackage {
     std::uint32_t version = character_package_version;
     // Resolved on load. A linked head is a source component of the normal character.
     std::filesystem::path gnm_head{};
+    // Saved facial performances included in the next game export.
+    std::vector<std::filesystem::path> face_takes{};
     bool gnm_knit_collar{true};
     bool gnm_two_view{};
     std::vector<CharacterMorphControl> morph_controls{};
@@ -506,6 +508,14 @@ struct CharacterCookOptions {
     bool generate_localization = true;
     bool overwrite_existing = true;
     bool verify_before_publish = false;
+    bool update_model_only = false;
+
+    static CharacterCookOptions model_only() {
+        CharacterCookOptions options;
+        options.bake_voice_lines = options.generate_prefabs = options.generate_localization = false;
+        options.verify_before_publish = options.update_model_only = true;
+        return options;
+    }
 };
 
 struct CharacterCookReport {
@@ -616,6 +626,15 @@ void evaluate_character_preview_pose(
     const std::filesystem::path& path,
     std::span<const float> mono_pcm,
     std::uint32_t sample_rate,
+    std::string& error);
+
+// Save a project document and its runtime outputs in the same transaction.
+[[nodiscard]] bool save_character_to_project(
+    const std::filesystem::path& document,
+    const CharacterPackage& package,
+    const std::filesystem::path& project_directory,
+    const CharacterCookOptions& options,
+    CharacterCookReport& out_report,
     std::string& error);
 
 // Stages and atomically publishes character artifacts directly into <project_dir>/assets/.
