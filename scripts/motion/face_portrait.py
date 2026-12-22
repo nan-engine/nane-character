@@ -10,7 +10,7 @@ import numpy as np
 from face_fit import FaceDetector, camera, face_crop
 from face_models import predictor, progress, verified
 import face_identity
-from face_files import dependencies, document
+from face_files import child, dependencies, document
 
 OUT = Path('portrait')
 ORIGIN = np.array([0, 1.6135, .070])
@@ -417,10 +417,22 @@ def previous_materials(folder, filename='head.naneasset.json'):
     # Retain authored PBR parameters, masks, normal maps and full-size atlases.
     model = document(folder, filename, '.naneasset.json')
     slots = {part['name']: part['material'] for part in model['submeshes']
-             if part['name'] not in ('surface','hands')}
+             if part['name'] not in ('surface', 'hands', 'groom', 'groom_roots')
+             and not part['name'].startswith('cloth_')}
     if set(slots) != {'skin', 'eye', 'gum', 'enamel', 'basehair'}:
         raise ValueError('Expected a Studio GNM portrait with five material slots.')
     dependencies(folder, OUT, dict(materials=slots.values()))
+    if model.get('studio_groom', {}).get('skin_base'):
+        original = child(folder, 'groom_source_skin.png', '.png')
+        skin = child(OUT, 'portrait_skin.png', '.png')
+        skin.write_bytes(original.read_bytes())
+        if model['studio_groom'].get('roughness_base'):
+            response = child(folder, 'groom_source_roughness.png', '.png')
+            child(OUT, 'portrait_skin_metallic_roughness.png', '.png').write_bytes(response.read_bytes())
+        hair = child(OUT, slots['basehair'], '.nanematerial.json')
+        material_data = json.loads(hair.read_bytes())
+        material_data['pbr']['base_color'][3] = 1.
+        hair.write_text(json.dumps(material_data, indent=2), encoding='utf-8')
     return slots
 
 

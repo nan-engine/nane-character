@@ -1842,6 +1842,7 @@ void generate_eyelash_grooms(
         const glm::vec3 eye_c = (side == 0) ? in.eye_l : in.eye_r;
         const float x_sign = (side == 0) ? 1.0F : -1.0F;
         for (int is_lower = 0; is_lower < 2; ++is_lower) {
+            if (is_lower ? !in.lower_lashes : !in.upper_lashes) continue;
             const std::size_t chain_idx = static_cast<std::size_t>(is_lower * 2 + side);
             // Some template landmarks sit on the inner lid, directly behind a
             // rim landmark. Following both made the lash strip fold into the eye.
@@ -1923,6 +1924,7 @@ void generate_beard_groom(
     const glm::vec3 center = in.jaw_center;
 
     const auto beard_zone_weight = [&](const glm::vec3& p) -> float {
+        if (!in.beard_zones.covers(p,in.mouth_center,s)) return 0.F;
         const float dx = p.x - in.mouth_center.x;
         const float abs_x = std::abs(dx);
         if (abs_x > 0.0690F * s ||
@@ -2134,7 +2136,7 @@ CharacterStrandGroomMesh build_strand_groom_impl(
     SplitMix64 lash_rng{inputs.seed ^ 0xa47c19e6d25308bfULL};
     SplitMix64 beard_rng{inputs.seed ^ 0x8e2059c47b16ad03ULL};
     generate_scalp_groom(inputs, col, scalp_rng, emit_geometry, out);
-    generate_eyebrow_grooms(inputs, col, brow_rng, emit_geometry, out);
+    if (inputs.brows) generate_eyebrow_grooms(inputs, col, brow_rng, emit_geometry, out);
     generate_eyelash_grooms(inputs, col, lash_rng, emit_geometry, out);
     generate_beard_groom(inputs, col, beard_rng, emit_geometry, out);
     return out;

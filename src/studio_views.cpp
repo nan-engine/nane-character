@@ -44,6 +44,10 @@ void CharacterStudioShell::render_four_views() {
     const auto h = imported_ ? imported_->extent.y : package_.body.height_meters;
     const auto w = imported_ ? imported_->extent.x : h;
     auto target = imported_ ? imported_->center : glm::vec3(0,.5f*h,0);
+    if (soma_ && soma_->follow && preview_pose_.bone_count) {
+        target.x=preview_pose_.model_space[0][3].x;
+        target.z=preview_pose_.model_space[0][3].z;
+    }
     const float distance = std::max(h, std::min(1.1f*h,w) / std::max(.25f,aspect)) * 1.24f / f;
     const glm::vec3 eye{0,target.y,distance};
     camera_ = FlyCamera(eye, -1.5707963268f, 0);

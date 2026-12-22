@@ -101,6 +101,26 @@ glm::vec4 sample_map(const WardrobeModelTexture& map, glm::vec2 uv) {
 
 } // namespace
 
+void paint_tailored_cloth(const CharacterPackage& pkg, const CharacterSubmeshBuild& sub, BakedPbrTextureSet& out) {
+    if (std::ranges::none_of(pkg.paint_strokes,[&](const auto& s){return s.target==sub.paint_target;})) return;
+    for (unsigned y=0;y<out.height;++y) for (unsigned x=0;x<out.width;++x) {
+        const auto i=(y*out.width+x)*4;
+        SurfaceMaterialSample sample;
+        for (int k=0;k<3;++k) {
+            sample.albedo[k]=srgb_to_linear_channel(out.base_color_rgba[i+k]/255.f);
+            sample.normal_ts[k]=out.normal_rgba[i+k]/127.5f-1.f;
+        }
+        sample.roughness=out.metallic_roughness_rgba[i+1]/255.f;
+        paint(pkg,sub,(x+.5f)/out.width,(y+.5f)/out.height,sample);
+        for (int k=0;k<3;++k) {
+            out.base_color_rgba[i+k]=float_to_unorm8(linear_to_srgb_channel(sample.albedo[k]));
+            out.normal_rgba[i+k]=float_to_unorm8(.5f+.5f*sample.normal_ts[k]);
+        }
+        out.metallic_roughness_rgba[i+1]=float_to_unorm8(sample.roughness);
+        out.metallic_roughness_rgba[i+2]=float_to_unorm8(sample.metalness);
+    }
+}
+
 PbrMaterial make_wardrobe_preset_material(const OutfitMaterialPreset preset,
                                           const glm::vec3& color) noexcept {
     PbrMaterial m{};

@@ -4,6 +4,12 @@ project(character_studio VERSION 0.1.4 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(NaneTools CONFIG REQUIRED)
+if(NOT EXISTS "${NaneTools_DIR}/../include/hair_rendering.hpp" OR
+   NOT EXISTS "${NaneTools_DIR}/../runtime/shaders/tressfx.comp.spv" OR
+   NOT EXISTS "${NaneTools_DIR}/../runtime/shaders/tressfx.vert.spv" OR
+   NOT EXISTS "${NaneTools_DIR}/../runtime/shaders/tressfx_aa.vert.spv")
+    message(FATAL_ERROR "Character Studio needs NaneTools with TressFX, masked SPOM and the matching model ABI. See docs/GROOM.md for the SDK export command.")
+endif()
 find_package(NaneUiKit 1.1 CONFIG QUIET HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../nane-ui-kit" "${NaneTools_DIR}/../ui-kit")
 if(NOT NaneUiKit_FOUND)
     include(FetchContent)
@@ -22,8 +28,24 @@ include(CTest)
 include(cmake/CharacterMotion.cmake)
 
 add_library(character_studio_authoring STATIC
+    src/soma_animation.cpp
+    src/soma_detail.cpp
+    src/soma_io.cpp
+    src/soma_solver.cpp
     src/character_ai_bridge.cpp
     src/character_hair_motion.cpp
+    src/hair_design.cpp
+    src/hair_simulation.cpp
+    src/hair_scalp.cpp
+    src/hair_locks.cpp
+    src/hair_facial.cpp
+    src/hair_bake.cpp
+    src/hair_weave.cpp
+    src/hair_lods.cpp
+    src/hair_gnm.cpp
+    src/hair_skin.cpp
+    src/hair_relief.cpp
+    src/hair_face_relief.cpp
     src/character_game_mesh.cpp
     src/character_gnm_head.cpp
     src/character_blender_hair.cpp
@@ -35,6 +57,17 @@ add_library(character_studio_authoring STATIC
     src/character_surface_picker.cpp
     src/character_wardrobe_mesh.cpp
     src/character_wardrobe_textures.cpp
+    src/tailoring_pattern.cpp
+    src/tailoring_drafts.cpp
+    src/tailoring_grading.cpp
+    src/tailoring_pose.cpp
+    src/tailoring_weights.cpp
+    src/tailoring_solver.cpp
+    src/tailoring_layers.cpp
+    src/tailoring_contact.cpp
+    src/tailoring_bake.cpp
+    src/tailoring_io.cpp
+    src/tailoring_gnm.cpp
     src/studio_grid.cpp
 )
 target_include_directories(character_studio_authoring PUBLIC src)
@@ -48,7 +81,14 @@ add_executable(nane_character_studio
     src/character_studio_shell.cpp
     src/character_trash.cpp
     src/studio_motion.cpp
+    src/studio_soma.cpp
+    src/studio_soma_ui.cpp
     src/studio_views.cpp
+    src/studio_tailoring.cpp
+    src/studio_groom.cpp
+    src/studio_groom_ui.cpp
+    src/studio_tailoring_ui.cpp
+    src/studio_tailoring_pose.cpp
     resources/nane_character_studio.rc
 )
 target_link_libraries(nane_character_studio PRIVATE nane::ui_kit character_studio_authoring nane::studio)
@@ -60,6 +100,13 @@ target_include_directories(nane_character_studio BEFORE PRIVATE "${NaneUiKit_DIR
 nane_configure_host(nane_character_studio)
 
 add_custom_target(character_studio_assets
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin/character_studio/docs"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/docs/GROOM.md"
+        "${CMAKE_BINARY_DIR}/bin/character_studio/docs/GROOM.md"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/docs/SOMA_ANIMATION.md"
+        "${CMAKE_BINARY_DIR}/bin/character_studio/docs/SOMA_ANIMATION.md"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/motion" "${worker_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
@@ -75,6 +122,30 @@ if(TARGET kimodo)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(nane_groom_tests tests/groom_tests.cpp)
+    target_link_libraries(nane_groom_tests PRIVATE character_studio_authoring shell32)
+    set_target_properties(nane_groom_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    nane_apply_cxx_warning_flags(nane_groom_tests)
+    add_dependencies(nane_groom_tests character_studio_assets nane_runtime_assets)
+    add_test(NAME nane_groom_tests COMMAND nane_groom_tests)
+    add_test(NAME nane_groom_mcp COMMAND "${worker_dir}/python/python.exe" -I -B -X utf8
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/groom_workflow.py" "$<TARGET_FILE:nane_character_studio>")
+    add_test(NAME nane_groom_gnm_mcp COMMAND "${worker_dir}/python/python.exe" -I -B -X utf8
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/groom_workflow.py" "$<TARGET_FILE:nane_character_studio>" --gnm)
+    set_tests_properties(nane_groom_gnm_mcp PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(nane_soma_tests tests/soma_tests.cpp)
+    target_link_libraries(nane_soma_tests PRIVATE character_studio_authoring)
+    set_target_properties(nane_soma_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    nane_apply_cxx_warning_flags(nane_soma_tests)
+    add_dependencies(nane_soma_tests nane_runtime_assets)
+    add_test(NAME nane_soma_tests COMMAND nane_soma_tests "${CMAKE_CURRENT_SOURCE_DIR}/scripts/motion/soma30.json")
+    add_executable(nane_tailoring_tests tests/tailoring_tests.cpp tests/tailoring_editor.cpp
+        src/studio_tailoring_ui.cpp src/studio_tailoring_pose.cpp)
+    target_link_libraries(nane_tailoring_tests PRIVATE character_studio_authoring nane::studio shell32 comdlg32)
+    set_target_properties(nane_tailoring_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    nane_apply_cxx_warning_flags(nane_tailoring_tests)
+    add_dependencies(nane_tailoring_tests character_studio_assets nane_runtime_assets)
+    add_test(NAME nane_tailoring_tests COMMAND nane_tailoring_tests)
     add_executable(nane_character_suite_tests tests/character_suite_tests.cpp)
     target_link_libraries(nane_character_suite_tests PRIVATE character_studio_authoring shell32)
     set_target_properties(nane_character_suite_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

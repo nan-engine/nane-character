@@ -3,6 +3,8 @@
 #include "cooked_model_asset.hpp"
 #include "pbr_material.hpp"
 #include "skeletal_animation.hpp"
+#include "tailoring.hpp"
+#include "hair_design.hpp"
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -128,6 +130,9 @@ enum class CharacterPaintTarget : std::uint8_t {
     outfit_primary = 1U,
     outfit_secondary = 2U,
     hair = 3U,
+    cloth_upper = 4U,
+    cloth_lower = 5U,
+    cloth_outer = 6U,
 };
 
 [[nodiscard]] std::string_view to_token(CharacterPaintTarget target) noexcept;
@@ -288,6 +293,7 @@ struct CharacterWardrobeSpec {
     glm::vec3 footwear_color{0.14F, 0.12F, 0.11F};
     glm::vec3 hair_color{0.16F, 0.11F, 0.08F};
     CharacterGroomSettings groom{};
+    std::optional<hair::Design> hair_design;
     float top_thickness = 0.016F;
     float bottom_thickness = 0.014F;
     float wear_and_tear = 0.15F;
@@ -365,6 +371,7 @@ struct CharacterPackage {
     CharacterBodyParams body{};
     std::vector<SculptStrokeRecord> sculpt_strokes{};
     CharacterWardrobeSpec wardrobe{};
+    tailoring::Outfit tailored{};
     std::vector<CharacterPaintStroke> paint_strokes{};
     VoiceProfileSpec voice{};
     ActingMotionSpec acting{};
@@ -519,6 +526,7 @@ struct CharacterCookOptions {
 };
 
 struct CharacterCookReport {
+    hair::BakeStats groom{};
     std::string character_slug{};
     std::filesystem::path model_asset_relative{};
     std::filesystem::path dialogue_relative{};

@@ -14,7 +14,18 @@ vertices. The default finish uses a 2048 px body atlas, a separate 1536 px
 face atlas and a 512 px iris texture. Skin, hands, the cropped hair base and
 body surface have tangent-space normal and packed occlusion/roughness maps.
 On an older GNM Body use **Character → Rebuild default materials** and save.
-The finish is part of the surface material. This workflow has no wardrobe fitting.
+The base finish is part of the surface material.
+
+* **Wardrobe** (shortcut **2**) opens clothing controls next to **Face**. On a
+  GNM Body, pick a pattern to open **Tailor**, adjust the fit and choose
+  **Bake & return**. **Properties** lists the equipped pieces. Change **Tint**
+  or **Fabric** to update an entire piece while keeping the cut and fit.
+  **Edit fit** reopens the saved pattern. Use **Remove...** to take a piece off.
+  **Base layer** changes the top and leggings colors even before adding a garment.
+  Press **Apply base colors** to refresh the underlying body material.
+  Press **Ctrl+S** in Studio to save the outfit with the body.
+* On a template, the same button opens **Wardrobe & Paint**, including the
+  original garment, shoe and accessory library. Those meshes use the template rig.
 
 * **Character** controls height, torso, neck, shoulders and pelvis. **Properties**
   adjusts regional volume, limb lengths, hands and feet. The presets preserve height
@@ -57,6 +68,10 @@ such as `classic` for the original package workflow.
 
 ## Studio templates
 
+Use **Groom** for guided hair, braids, ponytails, brows, lashes and facial hair
+on native templates and GNM Body. [Groom workflow and MCP examples](docs/GROOM.md)
+cover simulation, cutout relief, in-game TressFX and the matching NaneTools SDK.
+
 All character workflows live in a single native executable (`nane_character_studio.exe` on Windows) sharing one Vulkan 1.3 viewport for skin, eyes and strand hair, tier-specific character rig with optional hair bones, and non-destructive `.nanechar.json` package state:
 
 | Tab | Workspace (`--tab` / `--workspace`) | Capabilities |
@@ -90,6 +105,14 @@ In **Animations**, select a take in Properties and use the timeline to play or s
 Adjust start, end, speed, looping and in-place playback. **Save as copy** writes a
 new take. **Import take...** previews SOMA NPZ or Nane animation files for saving.
 An imported animated FBX produces a new take immediately.
+
+On a SOMA-30 or GNM Body rig, **Unbake & edit** opens the [SOMA animation editor](docs/SOMA_ANIMATION.md).
+For agent-driven editing, start with the [MCP workflow and command reference](docs/SOMA_ANIMATION.md#mcp-workflow).
+Start from Kimodo, a SOMA-30/77 NPZ, or **New SOMA animation**. Edit body and finger layers,
+extract IK paths, match takes, warp root motion and check foot contacts before saving a
+new playable clip. Choose **Open layers** on the saved take to continue editing.
+**Export SOMA NPZ** writes the selected motion with its rate, root travel, contacts and any
+SOMA-77 detail. **FBX / Cascadeur** contains the optional external exchange tools.
 
 To remove a clip from the current character's list, select it and click **Remove**
 below the list, or right-click its row and choose **Remove from list**. Click
@@ -315,7 +338,41 @@ With `3D brush on skin` enabled, `Skin Radius (m)` sets the dab size on the refe
 
 Clothing, hair, existing UV strokes and the explicit UV skin mode use `UV Radius` and `Mirror U`. These brushes paint the material texture, including repeated or neighboring UV islands within the dab.
 
-**Wardrobe & Paint** loads authored meshes for tops, bottoms, shoes, underwear and accessories. Fit follows the selected body proportions. Linen, denim and tactical weave use matte presets. The wardrobe library is in `assets/character_templates/wardrobe`. Source credits ship with the Studio and in each cooked clothed model. Existing outfit selections load automatically. Previously saved UV paint can land in a different place on the new meshes. Use **Cook & Verify** to publish a character with the new wardrobe.
+### Tailor
+
+Open **Wardrobe → New garment** or **Tailor** on a character template or GNM Body. The `--tailor` flag opens the fitting room directly. The **Upper**, **Lower** and **Outer** slots each store one editable garment. Draft **Jeans** first, choose **Bake & return**, then draft **Hooded jacket**. The lower layer participates in the jacket fitting. **Ball gown** has separate bodice, sash and skirt pieces. **Blank** starts a custom cut.
+
+1. In **Split** or **Pattern**, drag corners and add points. Open or save a portable `.pattern.json` file. Measurements use metres internally. **Open** adjusts a measured pattern to the current body. Hold Shift while clicking **Open** to keep the original proportions and scale by height alone. **3D fit** shows the same panels on the mannequin. Use the wheel to zoom, right drag to orbit and middle drag to pan.
+2. Draw a **Hole** inside a panel or drag a **Slit** from an edge. Both tools also work on the 3D surface. Refine the opening in the pattern. Select **Sew**, click two edges and use **Reverse** to change which endpoints meet. The arrows show stitch direction. **Unpick** releases a pair. Splitting a stitched edge opens that seam.
+3. Change **Fabric** per piece or enable **Edit all panels**. Adjust the tint, weave, imported print, physical thickness, mass, stretch, bend stiffness, spring back and damping. The print is stored as a repeating 256 × 256 RGB swatch. **Binding & stitches** controls hems, thread and surface details. Pocket outlines, zipper teeth and belt loops are texture details. **Volume & cut** controls the skirt sweep, initial gathers and optional hoop support.
+4. Press **Space** to start or pause. **Step** advances 1/180 second. Drag with **Pull**, scroll while holding to change depth and release with Shift to pin. **Pin** toggles an attachment. Use **Reset fit** to start from placement guides. Ctrl+Z and Ctrl+Y restore edits. A recut interpolates the previous fit and painted weights in panel coordinates.
+5. Open **Pose & weights** to compare **Bind**, **Sitting**, **Arms up**, **Step** and **Squat**. If Studio has a selected animation, **Clip frame** lets you scrub or step through it. Adjust **Pose blend** and release the slider. **Arm spread** rotates both arms out for this preview. Use **Original pose** to undo the offset. The animation and bind fitting stay unchanged. **Skin only** shows linear skinning. **Cloth** settles the sheet and underlying garments on the posed body with a floor and, for **Sitting**, a seat. Each change of pose starts a fresh test from the bind fitting.
+6. Enable **Weights**. Ctrl-click picks the strongest bone. Choose a bone by name and paint with **Set**, **Add**, **Erase** or **Smooth**. Holding Shift smooths. The brush follows sewn edges, respects slits and normalises up to four influences. Use **Set on point** to enter an exact weight between 0 and 1 for one vertex and its sewn copies. **Fit weights to drape** estimates weights from a settled pose and shows the resulting skinning. Compare several poses before saving. Use **Undo** or **Reset to auto** to discard weight edits.
+7. **Bake & return** builds a skinned mesh with UVs, hem thickness, material maps and the edited weights from the bind fitting. Ctrl+S in the main Studio saves the character and updates its game model. Ctrl+S inside Tailor saves the pattern alone. Reopen the garment's slot to edit its drape and weights. Physics runs in the fitting room. The baked game mesh uses skinning. [Clothing in motion](docs/TAILORING_RUNTIME.md) explains what the bake preserves and outlines possible future support for pose-dependent folds and local cloth physics.
+
+**Check clipping** pauses the simulation. Red points mark vertices or triangle centres more than 1 mm inside the body. Pink rings mark triangles that cross the body, another garment underneath or the seat. Amber points mark triangles that cross another triangle in the active garment. **Hand crosses body** counts hand triangles that intersect the rest of the body outside the arms. When the source animation leaves no gap, test **Arm spread** and check the original pose separately. Both tests include the full exterior, lining and exposed edges. Use **Focus deepest**, **Focus contact** and **Focus crossing** to inspect them. The underlayer counts refer to the body. The samples can miss a thin intersection, and the crossing test excludes touching and coplanar faces. **Strain** shows stretched edges. Review both sides and the side view, particularly where a sleeve meets the torso or a thigh meets the waistband.
+
+#### Thickness and folds
+
+In **Fabric**, enable **Edit all panels** for an entire piece of clothing, or select a panel to give it a separate construction. Try **Insulated** for a smooth shell or **Quilted** for stitched channels. **Lining & insulation** controls lining thickness and tint, filling depth, compressibility and quilting pitch. A zero filling depth gives a plain textile with optional lining. The displayed depth is the relaxed value. **Thickness map** shows the compressed depth in millimetres on the pattern and 3D surface. Hover over the garment in 3D to read the total, combined textile and lining, and remaining fill. Sewn edges, pressure between facing surfaces, stretch and tight bends reduce the local depth. The solver treats these layers as bonded. They share in-plane movement and have one compressible filling depth per sewn point. An independent garment in another slot can slide against this one.
+
+On a filled panel, the lining wraps around the exposed edge and the fill tapers toward it. The bend constraint follows the turns in the pattern and keeps pinned samples fixed during that pass. For a smooth padded rim, leave room between pins. To inspect a saved fit from an earlier build, run **Check clipping** before and after **Simulate**. Reopening the slot keeps the previous positions, so resettle the fabric and choose **Bake & return** to update it.
+
+**Width ease %** controls the relaxed width across the grain. A small negative value draws the garment in. **Length ease %** adds or removes length along the grain, which affects how much fabric can gather at a cuff or bend. Check strain after large adjustments. **Warp stretch** and **Weft stretch** control lengthwise and crosswise compliance. Uncheck **Match weft to warp** to set these independently.
+
+The **Jeans** draft uses **Denim**. For a heavier fabric, enable **Edit all panels** and choose **Heavy denim** (3.2 mm, 550 g/m²). To compare materials, switch between **Cotton** and **Heavy denim** on the same saved cut. Refit, then use **Pose & weights → Squat → Cloth**. The solver samples the two yarn directions and both diagonals of each triangle. Compressive strain drives buckling, **Crease retention** controls how much of a fold persists, and **Spring back** controls recovery. The smallest visible fold depends on the particle spacing.
+
+The bake uses the same exterior, reverse side and closed edge strips as the fitting room. The lining can have its own region of the UV atlas. Every expanded vertex inherits the skin weights of the sewn point. The saved garment keeps both the settled filling depth and the local textile thickness after compression. Saving a portable pattern keeps the uncompressed material settings.
+
+A portable drawing based on a measured draft includes its original reference contours. On import, Studio remeasures the destination body, maps the outline, holes and slit points by their distances to the reference edges and moves the placement guides and pins. The authored materials, sewing and manual pin offsets stay with the pieces. Newly added panels without reference contours and older drawings scale by height. Use **Check clipping** after changing the wearer. Skin weights and the settled shape live with the character, separate from the portable drawing. In MCP, use `action="pattern"` with the exported `pattern` object. Set `"grade":false` for height scaling only. The `recut` action always edits the current fit.
+
+The previous wardrobe library in `assets/character_templates/wardrobe` remains available for existing outfits, shoes and accessories. A tailored top or bottom takes precedence over the library selection for its slot. Source credits ship with Studio and in each cooked model that uses the library. Use **Cook & Verify** to publish a template character.
+
+For an isolated Windows workflow test, run `tests/tailoring_workflow.py` with the path to the Studio executable. MCP exposes the `tailoring` tool. For example, open a jacket with `{"action":"open","style":"Hooded jacket","steps":180}`, then test with `{"action":"pose","pose":"Arms up","drape":true,"steps":120,"check":true}`. The `weights` action accepts a bone name or index, a point index, brush mode, radius in metres, strength and target. The `learn` action adjusts weights from the current physical test. Use `fit` to resume the bind fitting and `bake` to apply it.
+
+Pass `"radius":0` for an exact point edit. For an animation sample use `{"action":"pose","clip":"run","time":0.31,"drape":true,"steps":135,"check":true}` on a character with that clip. Use `yaw`, `pitch`, `zoom` and an optional world-space `focus` vector for close comparisons. For a pose test, `arm_spread` accepts 0 to 30 degrees. Set it to 0 to restore the sample. An explicit clipping check returns `hand_body_crossings` for the input pose. Include `"surface":true` only when inspecting the full geometry. It returns the sheet and exterior positions, triangle indices, panel identifiers, welded point indices and local coordinates. With `check` enabled, `body_crossings`, `support_crossings` and `self_crossings` describe the simulated sheet. Their `shell_` counterparts cover the complete mesh including the lining and sealed edges. Compare against `shell_crossings` for the full self-intersection count. When both `surface` and `check` are set, `penetrating_points`, `crossing_points` and `fold_points` give the corresponding zero-based indices on the sheet. These match the red, pink and amber markers in the editor.
+
+With the fitting room open, `{"action":"fabric","fabric":"Quilted","fill":0.034,"lining":0.0011,"quilt":0.125,"ease":-0.085,"steps":175}` applies the same construction to all panels. Pass a zero-based `panel` for one piece. Lengths use metres. Pass `"thickness_map":true` for a measured comparison. The reply includes `min_thickness_mm` and `max_thickness_mm`. A seated clipping check also reports `seat_gap_mm` for the closest point above the seat footprint. Both `ease` and `length_ease` are fractions. Select `Heavy denim`, `Cotton` or another preset to compare the same cut under different loads.
 
 During a drag, gold dots follow the edited surface while the studio bakes the mesh and textures in the background. Long gestures update the model as bakes finish. Releasing the button submits any remaining edits. Save and Cook use the current brush strokes even while the viewport is catching up. MCP reports this in `get_character_summary.preview_render.pending`, with bake failures in `preview_render.error`.
 
@@ -442,6 +499,7 @@ can select coarse locks while keeping the portrait mesh at full detail.
 Pass `--mcp-stdio` to expose JSON-RPC 2.0 MCP tools on stdin/stdout (`serverInfo.name = "nane_character_studio"`), including:
 - Pass the exact `active_character` path from `list_project_characters` as `path` to `delete_character`. Use a `path` from the returned `trash` list with `restore_character`.
 - `animation_state` returns `clips` and `removed_clips`. Pass an exact label as `name` to `preview_animation`, `remove_animation` or `restore_animation`.
+- [SOMA animation over MCP](docs/SOMA_ANIMATION.md#mcp-workflow) covers generation, unbaking, layer and IK edits, validation, versioned saves and NPZ exchange. Call `soma_animation` with `{"action":"help"}` to read the installed guide.
 - Workspace & project management: `list_project_characters`, `load_character`, `new_character`, `set_workspace_tab`, `cook_character`, `get_character_summary`, `save_character`, `request_quit`
 - AI generators: `ai_generate_full_character`, `ai_generate_body`, `ai_generate_outfit`, `ai_generate_acting`
 - `edit_brush_history` takes `layer` (`sculpt` or `paint`) and `action` (`undo`, `redo` or `clear`). The result includes the sample count and availability of undo and redo.
@@ -462,5 +520,9 @@ The application and its private runtime are in `build\windows-release\bin`.
 
 On a Windows machine with Vulkan, run `python -B tests\animation_library.py build\windows-release\bin\nane_character_studio.exe`
 to check removal, reopening and restoration on a temporary copy of a bundled character.
+
+With the GNM Body models installed, run
+`build\windows-release\bin\character_studio\motion\python\python.exe -I -B tests\gnm_wardrobe.py build\windows-release\bin\nane_character_studio.exe`
+to verify fitting, material changes, saving, reopening and removal on a disposable body.
 
 To distribute a tagged build, put the application EXE, DLLs, resource directories and licenses at the root of `nane-character-windows-x64.zip` and attach it to the matching GitHub Release.

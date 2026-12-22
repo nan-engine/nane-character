@@ -124,16 +124,16 @@ def run_cpp(job):
         if not motion:
             raise RuntimeError(err.value.decode(errors='replace'))
         try:
-            if (api('motion_frames', u32, ptr)(motion) != opts.frames or
-                    api('motion_joints', u32, ptr)(motion) != 30):
-                raise ValueError('Expected SOMA-30 output')
+            joints = api('motion_joints', c.c_int, ptr)(motion)
+            if api('motion_frames', c.c_int, ptr)(motion) != opts.frames or joints not in (30, 77):
+                raise ValueError('Expected SOMA-30 or SOMA-77 output at the requested frame count')
 
             def read(name, *shape):
                 data = api('motion_' + name, c.POINTER(c.c_float), ptr)(motion)
                 if not data:
                     raise ValueError('Missing motion data')
                 return np.ctypeslib.as_array(data, (opts.frames, *shape)).copy()
-            return read('root_positions', 3), read('local_rotations_xyzw', 30, 4)
+            return read('root_positions', 3), read('local_rotations_xyzw', joints, 4)
         finally:
             free_motion(motion)
     finally:

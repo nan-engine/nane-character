@@ -47,6 +47,13 @@ public:
     }
 
     struct Attachment { std::array<std::uint32_t, 3> indices; glm::vec3 bary; };
+    // Project a guide onto the first visible skin triangle along a finite ray.
+    // Unlike a nearest point query this cannot jump across the lip or eyelid.
+    [[nodiscard]] Contact cast(glm::vec3 origin, glm::vec3 direction, float range) const noexcept {
+        Contact hit{{0, 1, 0},range};
+        if (!nodes_.empty()) ray(0,origin,direction,hit);
+        return hit;
+    }
     [[nodiscard]] Attachment attachment(glm::vec3 p, const Contact& hit) const noexcept {
         const auto& f = faces_[hit.face];
         const auto b = f.b - f.a, c = f.c - f.a;
@@ -80,6 +87,41 @@ private:
     std::vector<Node> nodes_;
     float center_x_;
     bool has_head_surface_;
+
+    void ray(std::size_t i,glm::vec3 origin,glm::vec3 direction,Contact& hit) const noexcept {
+        const auto& node=nodes_[i];
+        float near_t=0, far_t=hit.distance;
+        for (int k=0;k<3;++k) {
+            if (std::abs(direction[k])<1.e-8F) {
+                if (origin[k]<node.lo[k] || origin[k]>node.hi[k]) return;
+            } else {
+                const float a=(node.lo[k]-origin[k])/direction[k];
+                const float b=(node.hi[k]-origin[k])/direction[k];
+                near_t=std::max(near_t,std::min(a,b));
+                far_t=std::min(far_t,std::max(a,b));
+                if (far_t<near_t) return;
+            }
+        }
+        if (!node.count) {
+            ray(node.left,origin,direction,hit);
+            ray(node.right,origin,direction,hit);
+            return;
+        }
+        for (auto j=node.first;j<node.first+node.count;++j) {
+            const auto& f=faces_[j];
+            const auto e=f.b-f.a, g=f.c-f.a, h=glm::cross(direction,g);
+            const float det=glm::dot(e,h);
+            if (std::abs(det)<1.e-10F) continue;
+            const auto d=origin-f.a;
+            const float u=glm::dot(d,h)/det;
+            if (u<0 || u>1) continue;
+            const auto q=glm::cross(d,e);
+            const float v=glm::dot(direction,q)/det;
+            if (v<0 || v+u>1) continue;
+            const float t=glm::dot(g,q)/det;
+            if (t>=0 && t<hit.distance) hit={det>0?f.normal:-f.normal,t,j};
+        }
+    }
 
     bool hits_lateral_ray(std::size_t i, glm::vec3 p, bool right) const noexcept {
         const auto& node = nodes_[i];

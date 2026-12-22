@@ -5,7 +5,10 @@
 #include "character_hair_motion.hpp"
 #include "imported_character.hpp"
 #include "studio_motion.hpp"
+#include "studio_soma.hpp"
 #include "character_surface_picker.hpp"
+#include "studio_tailoring.hpp"
+#include "studio_groom.hpp"
 #include <nane/ui_kit.hpp>
 #include "fly_camera.hpp"
 #include "performance_metrics.hpp"
@@ -176,6 +179,7 @@ public:
 
 class CharacterStudioShell final {
     friend struct StudioMotion;
+    friend struct StudioSoma;
 public:
     CharacterStudioShell() = default;
     ~CharacterStudioShell();
@@ -260,6 +264,9 @@ public:
 
     void focus_camera_full_body() noexcept;
     void focus_camera_face() noexcept;
+    [[nodiscard]] bool tailoring_available() const;
+    void open_tailoring();
+    void draw_tailoring_patterns();
 
     [[nodiscard]] CharacterStudioWorkspace workspace() const noexcept {
         return active_workspace_;
@@ -267,6 +274,15 @@ public:
     void set_workspace(
         CharacterStudioWorkspace ws,
         ICharacterStudioTool* tool = nullptr) {
+        if (imported_) {
+            if (!motion_.has_body) return;
+            motion_.page = ws == CharacterStudioWorkspace::wardrobe_paint ?
+                StudioPanel::wardrobe : StudioPanel::character;
+            focus_camera_full_body();
+            return;
+        }
+        motion_.page = StudioPanel::character;
+        if (ws == CharacterStudioWorkspace::wardrobe_paint) focus_camera_full_body();
         if (active_workspace_ != ws) {
             active_workspace_ = ws;
             if (tool != nullptr) {
@@ -448,12 +464,15 @@ private:
     EditorUiKit ui_kit_{};
     bool imgui_initialized_ = false;
     RenderGui gui_{};
+    RenderPreview cloth_preview_{};
     ImTextureID viewport_texture_ = 0;
     std::uint64_t known_swapchain_generation_ = 0U;
     std::uint64_t known_viewport_generation_ = 0U;
 
     std::filesystem::path project_directory_{};
     StudioMotion motion_{};
+    std::unique_ptr<StudioSoma> soma_;
+    nlohmann::json soma_command(const nlohmann::json&);
     ScopedTempPreviewDir motion_dir_{};
     ScopedTempPreviewDir gnm_edit_dir_{};
     bool four_views_{};
@@ -493,6 +512,39 @@ private:
     int new_char_role_ = 0;
 
     CharacterPackage package_{};
+    std::optional<StudioTailoring> tailoring_;
+    void draw_gnm_wardrobe(bool properties);
+    std::array<std::optional<glm::vec3>,tailoring::slots.size()> garment_tints_{};
+    void change_garment(tailoring::Id slot, std::optional<glm::vec3> tint,
+                        std::optional<tailoring::Id> fabric, bool remove = false);
+    void apply_tailoring(tailoring::Outfit);
+    nlohmann::json tailoring_command(const nlohmann::json&);
+    std::optional<StudioGroom> groom_;
+    nlohmann::json groom_command(const nlohmann::json&);
+    static nlohmann::json groom_schema();
+    void draw_groom(ICharacterStudioTool&,CharacterToolFrameActions&);
+    void draw_guides(ImVec2,ImVec2,bool);
+    void advance_groom_capture();
+    struct GroomCapture {
+        ScopedTempPreviewDir workspace;
+        ImVec2 min{},max{};
+        std::uint32_t frames{};
+        bool busy{},requested{},ready{},panel{};
+        std::string error;
+    } groom_capture_;
+    struct GroomReview {
+        ScopedTempPreviewDir directory;
+        std::filesystem::path root;
+        std::string model;
+        hair::BakeStats stats;
+    };
+    std::optional<GroomReview> groom_review_;
+    hair::BakeStats review_groom();
+    void restore_groom();
+    void fit_groom();
+    void set_groom_lighting(int lighting,float azimuth);
+    hair::BakeStats apply_groom(const std::optional<hair::Design>&);
+    void close_groom();
     std::optional<ImportedCharacter> imported_{};
     std::array<char, 128> morph_filter_{};
     [[nodiscard]] const CookedSkeletonAsset& active_skeleton() const noexcept {

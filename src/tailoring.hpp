@@ -1,0 +1,385 @@
+#pragma once
+
+#include "cooked_model_asset.hpp"
+#include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
+#include <nlohmann/json_fwd.hpp>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace nane {
+struct CharacterPackage;
+struct CharacterMeshBuildResult;
+struct BakedPbrTextureSet;
+struct WardrobeSlotMesh;
+
+namespace tailoring {
+using V2 = glm::vec2;
+using V3 = glm::vec3;
+using Id = std::uint32_t;
+using Triangle = std::array<Id,3>;
+using Ring = std::vector<V2>;
+inline constexpr Id max_points = 12000;
+inline constexpr Id max_panels = 16;
+inline constexpr Id max_tile = 256;
+inline constexpr std::array slots{"Upper", "Lower", "Outer"};
+inline constexpr std::array styles{"Vest", "Tunic", "Dress", "Skirt", "Cape", "Blank", "Ball gown", "Jeans", "Hooded jacket"};
+inline constexpr std::array fabrics{"Cotton", "Silk", "Jersey", "Denim", "Taffeta", "Wool", "Tulle",
+                                    "Insulated", "Quilted", "Heavy denim"};
+inline constexpr std::array weaves{"Linen", "Denim", "Jersey", "Twill", "Plaid", "Print", "Brocade"};
+inline constexpr std::array names{"cloth_upper", "cloth_lower", "cloth_outer"};
+inline constexpr std::array poses{"Bind", "Sitting", "Arms up", "Step", "Squat", "Clip frame"};
+inline constexpr Id clip_pose=Id(poses.size()-1);
+inline constexpr std::array brushes{"Set", "Add", "Erase", "Smooth"};
+inline constexpr std::array finishes{"Plain", "Jeans front", "Jeans back", "Belt", "Belt back",
+                                     "Zip & welts", "Storm flap", "Ribbed cuff", "Hood facing"};
+[[nodiscard]] constexpr bool below(Id piece,Id edit) {
+    return piece!=edit && (edit==2 || (piece==1 && edit==0));
+}
+
+// Local pattern coordinates and world placement are Y-up, in metres. Each
+// contour has implicit closure. Ring zero is the outline, the rest are holes.
+struct Fabric {
+    V3 color{.22f,.49f,.58f};
+    float thickness = .0016f, stretch = .08f, bend = .35f, density = 190.f;
+    float repeat = .12f, roughness = .81f;
+    float recovery = .28f, damping = .24f;
+    Id weave{};
+    std::vector<std::uint8_t> print; // RGB swatch embedded once, no external file dependency.
+    float weft=-1, ease{}, crease{}; // -1 links weft compliance to warp for older patterns.
+    float length_ease{}; // Along-grain allowance independent of width.
+    float lining{}, fill{}, softness=.72f, quilt{}; // metres, except compressibility
+    V3 lining_color{.17f,.20f,.235f};
+    [[nodiscard]] float mass() const noexcept {
+        // Face fabric in g/m² plus a woven lining and a low-density batt.
+        return density+lining*120000.f+fill*8200.f;
+    }
+    [[nodiscard]] bool lined() const noexcept {return lining>0 || fill>0;}
+};
+// Sparse cross-sections place a flat cut around a limb before the first
+// solve. These are placement guides, independent of cloth mesh density.
+struct Guide {
+    float y{},left{},right{};
+    std::array<V3,5> arc{};
+};
+struct Panel {
+    std::string name;
+    std::vector<Ring> rings;
+    V3 origin{};
+    float yaw{}, wrap{}; // degrees, cylindrical radius (zero for flat pieces)
+    bool back{};
+    Fabric fabric;
+    float hoop{}; // Optional petticoat radius at the hem, in metres.
+    float sector{}; // Radians of the flat annular sector, zero for a straight cut.
+    Id gathers{};   // Initial folds across a half-turn. Free to move after placement.
+    float binding{}; // Width at free edges, in metres.
+    V3 thread{.88f,.69f,.38f};
+    bool topstitch{};
+    bool skirt_skin{}; // Smooth pelvis/thigh blend across a loose hem.
+    std::vector<Guide> guides{};
+    int leg{}; // -1/+1 in bind space, zero for non-leg panels.
+    int arm{};
+    Id finish{};
+    [[nodiscard]] V3 place(V2 local) const;
+    [[nodiscard]] float fall(V2 local) const noexcept;
+};
+struct Edge {
+    Id panel{}, ring{}, corner{};
+    auto operator<=>(const Edge&) const = default;
+};
+struct Seam {
+    Edge a, b;
+    bool reverse{};
+};
+struct Pin {
+    Id panel{};
+    V2 local{};
+    V3 target{};
+};
+struct Pattern {
+    Id slot{};
+    bool arm_space{};
+    float height = 1.78f, spacing = .022f;
+    std::vector<Panel> panels;
+    std::vector<Seam> seams;
+    std::vector<Pin> pins;
+    std::optional<Id> block; // Source of the unedited measurement contours.
+};
+struct Point {
+    V2 local{};
+    Id panel{}, weld{};
+};
+struct Sheet {
+    std::vector<Point> points;
+    std::vector<Triangle> faces;
+    std::vector<V3> positions;
+    std::vector<float> loft; // Settled filling depth at each point. Empty for a single textile.
+    std::vector<float> gauge; // Textile and lining under pressure, in metres.
+};
+struct Body;
+class Collider;
+// One sewn surface carries tangential stretch. The bonded sandwich adds a
+// compressible normal degree of freedom at each weld, shared by all UV copies.
+class ClothShell {
+public:
+    void build(const Pattern&,const Sheet&);
+    void reset_fill(Sheet&) const;
+    void limit(Id point,float space) noexcept;
+    void compress(Sheet&,std::span<const float> pressure);
+    // True when the exterior and rims cleared the collider without adjustment.
+    bool confine(Sheet&,const Body&,const Collider&);
+    void update(const Sheet&);
+    void occlusion(const Sheet&,std::span<V2> output) const;
+    void settle(Sheet&,std::span<const float> strain);
+    void bend_edges(Sheet&,std::span<const float> inverse_mass) const;
+    [[nodiscard]] bool ease_folds(Sheet&,float spacing);
+    [[nodiscard]] bool padded() const noexcept {return padded_;}
+    [[nodiscard]] float depth(Id point) const noexcept {return base_[point]+rest_[point];}
+    [[nodiscard]] float fitted_depth(const Sheet& sheet,Id point) const noexcept {
+        const auto j=sheet.points[point].weld;
+        return (sheet.gauge.empty()?base_[j]:sheet.gauge[j])+(sheet.loft.empty()?rest_[j]:sheet.loft[j]);
+    }
+    [[nodiscard]] float displayed_depth(Id point) const noexcept;
+    // Exterior first, lining second, followed by hard-normal edge strips.
+    std::vector<V3> positions,normals;
+    std::vector<Triangle> faces;
+    std::vector<Id> source;
+private:
+    std::vector<float> base_,rest_,softness_,space_,curvature_;
+    std::vector<V3> direction_;
+    std::vector<std::array<Id,2>> borders_;
+    struct HemBend {Id a,b,c; float turn,stiffness;};
+    std::vector<HemBend> hems_;
+    bool padded_{};
+    void directions(const Sheet&);
+    void project(const Sheet&);
+    bool confine_faces(Sheet&,const Body&,const Collider&);
+};
+[[nodiscard]] float quilt_profile(const Fabric&,V2 local) noexcept;
+struct Garment {
+    Pattern pattern;
+    Sheet sheet;
+    std::vector<CookedSkinVertex> skin;
+    bool hand_weights{};
+};
+using Outfit = std::vector<Garment>;
+using Skin = std::vector<CookedSkinVertex>;
+
+[[nodiscard]] float influence(const CookedSkinVertex&,Id joint) noexcept;
+[[nodiscard]] CookedSkinVertex interpolate_skin(const Skin&,Triangle,V3 bary);
+// A brush moves on the sewn surface, including across UV splits. Close
+// folds, opposite legs and the two sides of a slit remain independent.
+class WeightBrush {
+public:
+    void build(const Sheet&);
+    void apply(const Sheet&,Skin&,const CookedSkeletonAsset&,Id point,Id joint,Id mode,float radius,float strength,float target);
+private:
+    struct EdgeLength { float length; Id end; };
+    std::vector<std::vector<EdgeLength>> links_;
+    std::vector<float> distance_;
+    std::vector<EdgeLength> heap_;
+    Skin previous_;
+};
+
+struct Body {
+    struct Vertex { V3 p, normal; CookedSkinVertex skin; V3 color{.56f,.58f,.60f}; };
+    std::vector<Vertex> vertices;
+    std::vector<Triangle> faces;
+    float height{}, shoulders{}, hips{}, half_shoulder{}, left_sign=1;
+    Id bones{};
+    bool soma{};
+    CookedSkeletonAsset rig;
+    [[nodiscard]] V3 joint(Id bone) const;
+};
+[[nodiscard]] Body mannequin(const CharacterPackage& pkg);
+[[nodiscard]] Body mannequin(const CookedModelAsset& model);
+[[nodiscard]] float arm_clearance(const Outfit&, const CookedSkeletonAsset&, float height);
+[[nodiscard]] Pattern draft(const Body& body, Id style);
+[[nodiscard]] Pattern jeans(const Body&);
+[[nodiscard]] Pattern jacket(const Body&);
+void set_fabric(Fabric&,Id preset);
+void flare(Panel&,float ratio);
+void resize(Pattern&, float height);
+void validate(const Pattern&);
+[[nodiscard]] Sheet cut(const Pattern&);
+[[nodiscard]] std::array<V2,2> ends(const Pattern&, Edge);
+void unpick(Pattern&, Edge);
+void sew(Pattern&, Edge, Edge, bool reverse);
+void insert_corner(Pattern&, Edge, V2);
+void remove_corner(Pattern&, Edge);
+void remove_ring(Pattern&, Edge);
+void slash(Pattern&, Edge, V2 start, V2 tip, float opening);
+[[nodiscard]] nlohmann::json pattern_json(const Pattern&);
+[[nodiscard]] Pattern read_pattern(const nlohmann::json&);
+[[nodiscard]] nlohmann::json outfit_json(const Outfit&);
+[[nodiscard]] Outfit read_outfit(const nlohmann::json&, Id bone_count);
+[[nodiscard]] nlohmann::json read_file(const std::filesystem::path&);
+[[nodiscard]] nlohmann::json portable_pattern(const Pattern&,const Body&);
+[[nodiscard]] Pattern fit_pattern(const nlohmann::json&,const Body&,bool grade=true);
+void save_pattern(const std::filesystem::path&,const Pattern&,const Body&);
+[[nodiscard]] const Garment* find(const Outfit&, Id slot) noexcept;
+void replace(Outfit&, Garment);
+void import_print(Fabric&, const std::filesystem::path&);
+
+struct Closest {
+    float distance2{};
+    Id face{};
+    V3 p{}, n{}, bary{};
+};
+class Collider {
+public:
+    void build(const Body&);
+    void refit(const Body&);
+    [[nodiscard]] Closest nearest(const Body&, V3 p) const;
+    [[nodiscard]] bool intersects(const Body&,const std::array<V3,3>&) const;
+    [[nodiscard]] Id hand_crossings(const Body&) const;
+    [[nodiscard]] std::optional<Closest> crossing(const Body&,const std::array<V3,3>&,
+                                                  std::span<const std::uint8_t> skip={}) const;
+    [[nodiscard]] float room(const Body&,V3 origin,V3 direction,float distance) const;
+private:
+    struct Node { V3 lo, hi; Id first, count, right; };
+    std::vector<Node> nodes_;
+    std::vector<Id> order_;
+    Id split(const Body&, Id first, Id count);
+    void query(const Body&, V3 p, Id node, Closest& best) const;
+};
+
+struct FitReport {
+    Id vertices{},centres{},deepest{};
+    Id underlayers{},under_vertices{},under_centres{};
+    float under_depth_mm{};
+    float depth_mm{},p95_strain{};
+    std::optional<float> seat_gap_mm;
+    Id crossings{},body_faces{},support_faces{},hand_crossings{};
+    Id shell_crossings{},shell_body_faces{},shell_support_faces{};
+    std::vector<Id> markers,folds,intersections;
+};
+using Surface=std::array<V3,3>;
+[[nodiscard]] bool crosses_face(const Surface&,const Surface&);
+
+class ClothContact {
+public:
+    enum class Phase { drape,thickness,check };
+    void build(const Sheet&,const ClothShell&);
+    [[nodiscard]] bool resolve(Sheet&,std::span<const float> clearance,float spacing,ClothShell&,bool first,
+                               Phase phase=Phase::drape);
+    [[nodiscard]] bool moved(Id root) const noexcept {return weights_[root]>0;}
+    [[nodiscard]] bool shell_clear() const noexcept {return clear_;}
+private:
+    struct Box {V3 lo,hi;};
+    struct Node {Box box; Id first,count,right; bool dirty{};};
+    std::vector<Node> nodes_;
+    std::vector<Id> order_;
+    std::vector<Box> bounds_;
+    bool clear_{};
+    std::vector<Triangle> roots_;
+    std::vector<Triangle> rims_;
+    std::vector<V3> offsets_;
+    std::vector<float> weights_;
+    Id split(const Sheet&,Id first,Id count);
+};
+class Simulation {
+public:
+    // One body BVH per fitting session. Pattern edits only rebuild the sheet.
+    void set_body(Body);
+    void reset(const Pattern&, const Garment* resume = nullptr);
+    [[nodiscard]] Skin recut(const Pattern&,const Pattern& old_cut,const Sheet& old,const Skin& prior,bool keep_fit);
+    void layers(const Outfit&,Id active_slot,std::span<const glm::mat4> matrices={});
+    void update_layer(const Simulation&,Id first);
+    void pose(const Body& bind,const Garment&,const Outfit&,Id test,float blend,bool physical,Pattern& active,
+              std::span<const glm::mat4> clip={},float spread=0);
+    void step(const Pattern&);
+    void grab(Id point, V3 target, float radius);
+    void release() noexcept { drag_.clear(); }
+    void pins(const Pattern&);
+    [[nodiscard]] Garment bake(const Pattern&) const;
+    [[nodiscard]] FitReport inspect() const;
+    [[nodiscard]] Skin learn(const Simulation& fitting,const Skin& original,float strength) const;
+    [[nodiscard]] const Sheet& sheet() const noexcept { return sheet_; }
+    [[nodiscard]] const ClothShell& shell() const noexcept {return shell_;}
+    [[nodiscard]] const Body& body() const noexcept { return body_; }
+    [[nodiscard]] const Body& support() const noexcept { return support_; }
+    [[nodiscard]] std::span<const float> strain() const noexcept { return strain_; }
+    [[nodiscard]] std::span<const Id> pinned() const noexcept { return pinned_; }
+    [[nodiscard]] float speed() const noexcept { return speed_; }
+    [[nodiscard]] Id steps() const noexcept { return steps_; }
+    float gravity = 1.f;
+    bool self_contact = true;
+private:
+    struct Link { Id a, b; float rest, compliance, lambda; V3 grain{}; };
+    struct Patch { Triangle face; V3 normal; float area; };
+    struct Hinge { Id a,b,c,d; float strength, length, rebound,retention,memory{}; };
+    struct Handle { Id id; V3 target; float weight; };
+    struct Contact { V3 point{}, normal{}; float margin{}; bool rigid{}; };
+    Body body_;
+    Collider collider_;
+    Body support_;
+    Id layer_points_{},layer_faces_{},layer_count_{};
+    Collider support_collider_;
+    std::vector<Contact> outer_contacts_;
+    std::vector<V3> follow_;
+    std::vector<glm::mat4> motion_;
+    V3 seat_{}, half_seat_{};
+    void support_contact(bool refresh);
+    Sheet sheet_;
+    ClothShell shell_;
+    ClothContact contact_;
+    std::vector<Link> links_;
+    struct RestFrame { V2 weft{},warp{}; float area{}; };
+    std::vector<RestFrame> rest_frames_;
+    std::vector<Patch> patches_;
+    std::vector<Hinge> folds_;
+    std::vector<V3> previous_, sum_, outward_;
+    std::vector<V2> previous_depth_;
+    std::vector<std::uint8_t> blocked_;
+    bool separated_{};
+    void preserve_contacts(bool exterior_clear);
+    struct Gap {Id point; V3 normal,origin; float distance;};
+    std::vector<Gap> gaps_;
+    void find_gaps(const Pattern&,std::span<const V3> guides);
+    void order_surfaces();
+    std::vector<Id> counts_, pinned_;
+    std::vector<float> mass_inv_, strain_, clearance_;
+    std::vector<float> drop_,freedom_;
+    struct Buckle {
+        glm::vec4 phase{},load{};
+        float weight{};
+        float amplitude{},retention{},curvature{},pressure{};
+    };
+    std::vector<Buckle> buckles_;
+    std::vector<Handle> drag_, fixed_;
+    struct Tether { V3 origin; float limit; };
+    std::vector<Tether> tethers_;
+    std::vector<Contact> contacts_;
+    std::vector<int> cells_, next_;
+    Id steps_{};
+    float speed_{}, spacing_{};
+    void initialise(const Pattern&,Sheet,bool resume);
+    void close_seams();
+    void straighten();
+    void unfold();
+    void buckle();
+    void separate();
+    void collide(bool refresh,bool local=false);
+    void contact_faces(bool local=false);
+    void clear_edges();
+    void resolve_creases(bool local=false);
+    void measure_strain();
+};
+[[nodiscard]] WardrobeSlotMesh mesh(const Garment&, float height);
+void occlude(const Outfit&,float height,std::span<const V3> positions,std::span<std::uint8_t> covered);
+[[nodiscard]] BakedPbrTextureSet textures(const Garment&, Id resolution);
+[[nodiscard]] std::vector<std::uint8_t> preview_atlas(const Pattern&, const Sheet&, Id resolution, std::vector<V2>& uv,
+                                                      std::span<V2> lining_uv={});
+[[nodiscard]] V3 swatch(const Fabric&, V2 local);
+[[nodiscard]] Outfit load_gnm_outfit(const std::filesystem::path& model, Id bone_count);
+[[nodiscard]] Body fitting_body(const std::filesystem::path& model,CookedModelAsset&);
+// Stage an editable GNM revision in a new private folder. No project writes.
+void stage_gnm(const std::filesystem::path& model, const std::filesystem::path& folder, const Outfit&);
+} // namespace tailoring
+} // namespace nane

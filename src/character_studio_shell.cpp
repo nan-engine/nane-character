@@ -603,7 +603,7 @@ bool CharacterStudioShell::parse_cli_args(
             arg == "--hood" || arg == "--no-hood" ||
             arg == "--closeup" || arg == "--motion-matching" ||
             arg == "--occlude-body" || arg == "--no-occlude-body" ||
-            arg == "--rig-overlay") {
+            arg == "--tailor" || arg == "--rig-overlay") {
             out_args.options[std::string(arg.substr(2U))] = "true";
             continue;
         }
@@ -847,7 +847,8 @@ int CharacterStudioShell::run(
             }
         }
 
-        if (!preview_paused_) {
+        if (soma_) soma_->tick(*this,dt_seconds);
+        else if (!preview_paused_) {
             preview_time_ += dt_seconds;
             if ((imported_ || !package_.gnm_head.empty() || motion_.page == StudioPanel::animations ||
                  preview_clip_name_.starts_with("Preview / ")) && !preview_matching_) {
@@ -895,7 +896,8 @@ int CharacterStudioShell::run(
             scene_instances_, scene_models_, scene_lights_);
         if (view.revision != submitted_scene_revision_) {
             std::string scene_err;
-            const auto asset_root = imported_ ? imported_->root : preview_temp_dir_.dir / "assets";
+            const auto asset_root = groom_review_ ? groom_review_->root :
+                imported_ ? imported_->root : preview_temp_dir_.dir / "assets";
             const bool submitted = renderer_.update_editor_scene(view, asset_root, scene_err);
             // A resident studio floor alone does not make a character available for picking.
             preview_available_ = submitted && renderer_.inspect_rendered_node(preview_node_id_).has_model_draw;
@@ -906,7 +908,14 @@ int CharacterStudioShell::run(
             submitted_scene_revision_ = view.revision;
         }
 
-        if (imported_) {
+        if (groom_review_) {
+            renderer_.set_skinned_model_pose(preview_node_id_,groom_review_->model,preview_pose_.active_skin_matrices());
+        } else if (soma_) {
+            sample_animation_clip(active_skeleton(),soma_->playing(),preview_time_,false,preview_pose_);
+            compute_skinning_matrices(active_skeleton(),preview_pose_);
+            soma_->track_camera(*this);
+            renderer_.set_skinned_model_pose(preview_node_id_,preview_model_rel_,preview_pose_.active_skin_matrices());
+        } else if (imported_) {
             sample_imported_pose();
         } else if (preview_node_id_ && !preview_mesh().skeleton.bones.empty()) {
             FacialPreviewParams effective_facial = preview_facial_;
@@ -962,6 +971,7 @@ int CharacterStudioShell::run(
             prev_clock = std::chrono::steady_clock::now();
         }
         ++rendered_frames_;
+        if (groom_capture_.busy) advance_groom_capture();
 
         if (!screenshot_output_path_.empty()) {
             const std::size_t expected_textures = (imported_ ? 0U : preview_mesh().submeshes.size() * 3U) +
@@ -1110,7 +1120,7 @@ void CharacterStudioShell::initialize_gui(
         1U,
         0U,
         AntiAliasingSettings{.method = AntiAliasingMethod::smaa, .smaa_quality = SmaaQuality::medium},
-        !args.screenshot_path.empty(),
+        !args.screenshot_path.empty() || args.mcp_stdio,
         true,
         true,
         studio_lighting,
@@ -1205,6 +1215,8 @@ void CharacterStudioShell::initialize_gui(
     four_views_ = args.find_option("layout") == "quad";
     if (args.has_flag("face")) motion_.page = StudioPanel::face;
     else if ((imported_ && !motion_.has_body) || args.has_flag("animations")) motion_.page = StudioPanel::animations;
+    else if (motion_.has_body && args.initial_workspace == CharacterStudioWorkspace::wardrobe_paint)
+        motion_.page = StudioPanel::wardrobe;
 
     rebuild_preview_assets();
     preview_rebuild_requested_ = false;
@@ -1313,6 +1325,7 @@ void CharacterStudioShell::initialize_gui(
     if (args.has_flag("rig-overlay")) {
         set_show_skeleton_overlay(true);
     }
+    if (args.has_flag("tailor")) open_tailoring();
 
     if (args.ollama.enable_network) {
         trigger_ollama_probe_async();
@@ -1373,6 +1386,7 @@ void CharacterStudioShell::initialize_render_gui() {
 }
 
 void CharacterStudioShell::shutdown_render_gui() noexcept {
+    cloth_preview_.destroy(imgui_initialized_);
     gui_.shutdown();
 }
 
@@ -1573,7 +1587,8 @@ void CharacterStudioShell::set_grid_visible(bool enabled) {
 }
 
 void CharacterStudioShell::update_orbit_camera() noexcept {
-    orbit_distance_ = std::clamp(orbit_distance_, 0.35F, 128.0F);
+    // Centre the groom orbit on a lid or a group of roots for close inspection.
+    orbit_distance_ = std::clamp(orbit_distance_, groom_ ? 0.12F : 0.35F, 128.0F);
     orbit_elevation_ = std::clamp(orbit_elevation_, -1.25F, 1.35F);
 
     const float cos_el = std::cos(orbit_elevation_);
@@ -1581,7 +1596,17 @@ void CharacterStudioShell::update_orbit_camera() noexcept {
         cos_el * std::sin(orbit_azimuth_),
         std::sin(orbit_elevation_),
         cos_el * std::cos(orbit_azimuth_));
-    const glm::vec3 eye = orbit_target_ + offset * orbit_distance_;
+    // At macro distances the near plane would slice through the nose or
+    // the hair. Continue zooming optically at a safe working distance.
+    const float radius = std::max(.35F, orbit_distance_);
+    if (groom_) {
+        const auto lens = groom_->lens_fov;
+        const float fov = radius==orbit_distance_?lens:
+            glm::degrees(2.F*std::atan(std::tan(.5F*glm::radians(lens))*orbit_distance_/radius));
+        if (std::abs(renderer_.vertical_fov_degrees()-fov)>.00001F)
+            renderer_.set_vertical_fov_degrees(fov);
+    }
+    const glm::vec3 eye = orbit_target_ + offset * radius;
     const glm::vec3 forward = glm::normalize(orbit_target_ - eye);
     const float pitch = std::asin(std::clamp(forward.y, -0.99F, 0.99F));
     const float yaw = std::atan2(forward.z, forward.x);
@@ -1589,6 +1614,8 @@ void CharacterStudioShell::update_orbit_camera() noexcept {
 }
 
 void CharacterStudioShell::focus_camera_full_body() noexcept {
+    if (groom_) groom_->lens_fov=40.F;
+    if (soma_) { soma_->camera_offset={}; soma_->hand_focus=-1; }
     static_cast<void>(renderer_.set_vertical_fov_degrees(40.0F));
     if (imported_) {
         orbit_target_ = imported_->center;
@@ -1607,6 +1634,8 @@ void CharacterStudioShell::focus_camera_full_body() noexcept {
 }
 
 void CharacterStudioShell::focus_camera_face() noexcept {
+    if (groom_) groom_->lens_fov=34.F;
+    if (soma_) { soma_->camera_offset={}; soma_->hand_focus=-1; }
     static_cast<void>(renderer_.set_vertical_fov_degrees(34.0F));
     if (imported_) {
         const auto size = imported_->extent;
@@ -2136,6 +2165,105 @@ void CharacterStudioShell::sample_imported_pose() {
     renderer_.set_skinned_model_pose(preview_node_id_, preview_model_rel_, preview_pose_.active_skin_matrices());
 }
 
+// Quick fabric changes keep the fitted sheet and skin weights. Only Tailor
+// should re-drape a saved piece or change the cut of its individual panels.
+void CharacterStudioShell::change_garment(tailoring::Id slot, std::optional<glm::vec3> tint,
+                                          std::optional<tailoring::Id> fabric, bool remove) {
+    if (!imported_ || !motion_.has_body || !tailoring_available() || tailoring_)
+        throw std::runtime_error("Open a GNM Body in the project and finish editing first.");
+    if (!remove && !tint && !fabric) throw std::runtime_error("Choose a tint or fabric.");
+    if (tint && !(glm::all(glm::greaterThanEqual(*tint,glm::vec3(0))) &&
+                  glm::all(glm::lessThanEqual(*tint,glm::vec3(1)))))
+        throw std::runtime_error("Use RGB values between 0 and 1.");
+    const auto& key = imported_->model;
+    const auto asset = imported_->root/std::filesystem::path(std::u8string(key.begin(),key.end()));
+    auto clothes = tailoring::load_gnm_outfit(asset,tailoring::Id(imported_->skeleton.bones.size()));
+    const auto it = std::ranges::find_if(clothes,[slot](const auto& item){return item.pattern.slot == slot;});
+    if (it == clothes.end()) throw std::runtime_error("Choose an equipped garment.");
+    if (remove) clothes.erase(it);
+    else {
+        if (fabric) {it->sheet.loft.clear();it->sheet.gauge.clear();}
+        for (auto& panel : it->pattern.panels) {
+            if (tint) panel.fabric.color = *tint;
+            if (fabric) tailoring::set_fabric(panel.fabric,*fabric);
+        }
+    }
+    apply_tailoring(std::move(clothes));
+}
+
+void CharacterStudioShell::draw_gnm_wardrobe(bool properties) {
+    using namespace tailoring;
+    if (!imported_ || !motion_.has_body) return;
+    if (motion_.profile_path.empty()) {
+        ImGui::TextWrapped("Open this GNM Body inside project assets to edit its wardrobe.");
+        return;
+    }
+    ImGui::BeginDisabled(!tailoring_available() || tailoring_.has_value());
+    if (!properties) {
+        draw_tailoring_patterns();
+        ImGui::TextWrapped("Adjust seams, pins and individual panels. Ctrl+S in Studio saves the outfit with the character.");
+    } else {
+        ImGui::SeparatorText("Base layer");
+        auto& draft_colors = motion_.body_edit;
+        studio::property("Top");
+        ImGui::ColorEdit3("##base-top",draft_colors.base_top.data(),ImGuiColorEditFlags_NoLabel);
+        studio::property("Leggings");
+        ImGui::ColorEdit3("##base-bottom",draft_colors.base_bottom.data(),ImGuiColorEditFlags_NoLabel);
+        const bool changed = motion_.body.base_top != draft_colors.base_top ||
+                             motion_.body.base_bottom != draft_colors.base_bottom;
+        if (studio::action("Apply base colors",changed))
+            motion_.build_body(*this,{{"base_top",draft_colors.base_top},{"base_bottom",draft_colors.base_bottom}});
+        ImGui::SeparatorText("Equipped garments");
+        bool equipped = false;
+        for (Id slot=0; slot<slots.size(); ++slot) {
+            auto& tint = garment_tints_[slot];
+            if (!tint) continue;
+            equipped = true;
+            ImGui::PushID(static_cast<int>(slot));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(studio::blue,"%s",slots[slot]);
+            ImGui::SameLine(90);
+            if (ImGui::Button("Edit fit")) {
+                open_tailoring();
+                if (tailoring_) {
+                    try { tailoring_->choose(slot); }
+                    catch (const std::exception& e) { tailoring_.reset(); set_status(e.what(),EditorTone::danger); }
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Remove...")) ImGui::OpenPopup("Remove garment");
+            bool remove = false;
+            if (ImGui::BeginPopup("Remove garment")) {
+                ImGui::Text("Remove the %s garment and pattern?",slots[slot]);
+                if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                ImGui::SameLine();
+                if (ImGui::Button("Remove")) { remove = true; ImGui::CloseCurrentPopup(); }
+                ImGui::EndPopup();
+            }
+            studio::property("Tint");
+            ImGui::ColorEdit3("##tint",&tint->x,ImGuiColorEditFlags_NoLabel);
+            const bool recolor = ImGui::IsItemDeactivatedAfterEdit();
+            studio::property("Fabric");
+            std::optional<Id> preset;
+            if (ImGui::BeginCombo("##fabric","Apply preset...")) {
+                for (Id i=0; i<fabrics.size(); ++i)
+                    if (ImGui::Selectable(fabrics[i])) preset = i;
+                ImGui::EndCombo();
+            }
+            ImGui::Separator();
+            ImGui::PopID();
+            if (remove || recolor || preset) {
+                try { change_garment(slot,recolor ? tint : std::nullopt,preset,remove); }
+                catch (const std::exception& e) { set_status(e.what(),EditorTone::danger); }
+                break;
+            }
+        }
+        ImGui::TextWrapped("%s",equipped ? "Tint and fabric apply to all panels of a garment." :
+                           "No garments yet. Choose a pattern above or open a saved pattern in Tailor.");
+    }
+    ImGui::EndDisabled();
+}
+
 void CharacterStudioShell::draw_model_inspector() {
     const auto& doc = *imported_;
     ui_kit_.section_header(EditorIcon::cube, "Imported character");
@@ -2280,6 +2408,24 @@ void CharacterStudioShell::handle_sdl_event(
     if (imgui_initialized_) {
         ImGui_ImplSDL3_ProcessEvent(&event);
     }
+    if (soma_) {
+        if (event.type==SDL_EVENT_QUIT || (event.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+            event.window.windowID==main_window_id_)) soma_->ask_close=true;
+        if (event.type==SDL_EVENT_DROP_FILE || event.type==SDL_EVENT_KEY_DOWN ||
+            event.type==SDL_EVENT_QUIT || event.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED) return;
+    }
+    if (groom_) {
+        if (event.type == SDL_EVENT_QUIT || (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+            event.window.windowID == main_window_id_)) groom_->ask_close=true;
+        if (event.type == SDL_EVENT_DROP_FILE || event.type == SDL_EVENT_KEY_DOWN ||
+            event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return;
+    }
+    if (tailoring_) {
+        if (event.type == SDL_EVENT_QUIT || (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+            event.window.windowID == main_window_id_)) tailoring_->ask_close=true;
+        if (event.type == SDL_EVENT_DROP_FILE || event.type == SDL_EVENT_KEY_DOWN ||
+            event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return;
+    }
     if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
         const std::string_view filename(event.drop.data);
         request_open(std::filesystem::path(std::u8string(filename.begin(), filename.end())), tool);
@@ -2321,7 +2467,8 @@ void CharacterStudioShell::handle_sdl_event(
                 copy_cstr(new_char_slug_buf_.data(), new_char_slug_buf_.size(), "new_character");
                 open_new_char_modal_ = true;
             }
-        } else if (imported_ && event.key.key >= SDLK_1 && event.key.key <= SDLK_4) {
+        } else if (imported_ && event.key.key >= SDLK_1 && event.key.key <= SDLK_4 &&
+                   (!motion_.has_body || event.key.key > SDLK_2)) {
             return;
         } else if (!ctrl && !alt && event.key.key == SDLK_1) {
             set_workspace(CharacterStudioWorkspace::anatomy_groom, &tool);
@@ -2344,7 +2491,7 @@ void CharacterStudioShell::handle_sdl_event(
 
 bool CharacterStudioShell::render_gui_frame(
     ICharacterStudioTool& tool,
-    float /*dt_seconds*/,
+    float dt_seconds,
     std::chrono::steady_clock::time_point frame_begin,
     const bool cooked_before_ui) {
     CharacterToolFrameActions actions{};
@@ -2352,10 +2499,29 @@ bool CharacterStudioShell::render_gui_frame(
         process_mcp_commands(tool, actions);
     }
 
+    if (tailoring_) tailoring_->prepare_atlas(gui_,cloth_preview_);
     gui_.new_frame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
 
+    if (soma_) {
+        soma_->draw(*this,tool,actions);
+        if (soma_->exit) {
+            soma_->close(*this);
+            soma_.reset();
+        }
+    } else if (groom_) {
+        draw_groom(tool,actions);
+    } else if (tailoring_) {
+        const auto result=tailoring_->draw(dt_seconds);
+        if (result!=StudioTailoring::Result::editing) {
+            try {
+                if (result!=StudioTailoring::Result::discard)
+                    apply_tailoring(tailoring_->finish(result));
+                tailoring_.reset();
+            } catch (const std::exception& e) { tailoring_->error=e.what(); }
+        }
+    } else {
     draw_top_toolbar(tool, actions);
     const ImGuiViewport* main_vp = ImGui::GetMainViewport();
     const ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(0U, main_vp, ImGuiDockNodeFlags_None);
@@ -2387,20 +2553,32 @@ bool CharacterStudioShell::render_gui_frame(
     ImGui::End();
     if (ImGui::Begin("Character")) {
         const auto panel = [&](const char* label, StudioPanel target) {
-            const bool active = motion_.page == target;
+            const auto selected = !imported_ && motion_.page == StudioPanel::character &&
+                active_workspace_ == CharacterStudioWorkspace::wardrobe_paint ? StudioPanel::wardrobe : motion_.page;
+            const bool active = selected == target;
             if (active) ImGui::PushStyleColor(ImGuiCol_Button, studio::accent);
             if (ImGui::Button(label)) {
-                motion_.page = target;
-                if (target == StudioPanel::face) {
-                    motion_.check_face_models();
-                    focus_camera_face();
-                } else if (motion_.has_body) focus_camera_full_body();
+                if (target == StudioPanel::wardrobe) set_workspace(CharacterStudioWorkspace::wardrobe_paint,&tool);
+                else if (target == StudioPanel::character && !imported_ &&
+                         active_workspace_ == CharacterStudioWorkspace::wardrobe_paint)
+                    set_workspace(CharacterStudioWorkspace::anatomy_groom,&tool);
+                else {
+                    motion_.page = target;
+                    if (target == StudioPanel::face) {
+                        motion_.check_face_models();
+                        focus_camera_face();
+                    } else if (motion_.has_body) focus_camera_full_body();
+                }
             }
             if (active) ImGui::PopStyleColor();
         };
         panel("Character", StudioPanel::character);
         ImGui::SameLine();
         panel("Face", StudioPanel::face);
+        if (!imported_ || motion_.has_body) {
+            ImGui::SameLine();
+            panel("Wardrobe", StudioPanel::wardrobe);
+        }
         ImGui::SameLine();
         panel("Animations", StudioPanel::animations);
         ImGui::Separator();
@@ -2422,6 +2600,7 @@ bool CharacterStudioShell::render_gui_frame(
             if (ImGui::SmallButton("Dismiss")) motion_.last_error.clear();
         }
         if (motion_.page == StudioPanel::face) motion_.face_panel(*this);
+        else if (motion_.page == StudioPanel::wardrobe) draw_gnm_wardrobe(false);
         else if (motion_.page == StudioPanel::animations) {
             if (!motion_.generating()) motion_.animations(*this);
         }
@@ -2434,6 +2613,7 @@ bool CharacterStudioShell::render_gui_frame(
     draw_viewport_panel(tool, actions);
     if (ImGui::Begin("Properties")) {
         if (motion_.page == StudioPanel::animations) motion_.properties(*this);
+        else if (motion_.page == StudioPanel::wardrobe) draw_gnm_wardrobe(true);
         else if (motion_.page == StudioPanel::face) {
             if (motion_.has_body) motion_.body_panel(*this,true);
             if (!motion_.has_body || motion_.has_portrait) motion_.identity_panel(*this);
@@ -2502,6 +2682,7 @@ bool CharacterStudioShell::render_gui_frame(
     ImGui::End();
 
     draw_modals(tool);
+    }
 
     ImGui::Render();
     ImDrawData* const draw_data = ImGui::GetDrawData();
@@ -2614,8 +2795,13 @@ void CharacterStudioShell::draw_top_toolbar(
             if (ImGui::MenuItem("Cook & Verify")) actions.cook_to_project = true;
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Workspace", !imported_)) {
-            for (int i = 0; i < 4; ++i)
+        if (ImGui::BeginMenu("Workspace", !imported_ || motion_.has_body)) {
+            if (motion_.has_body) {
+                if (ImGui::MenuItem("GNM Body",keys[0],motion_.page == StudioPanel::character))
+                    set_workspace(CharacterStudioWorkspace::anatomy_groom,&tool);
+                if (ImGui::MenuItem("Wardrobe",keys[1],motion_.page == StudioPanel::wardrobe))
+                    set_workspace(CharacterStudioWorkspace::wardrobe_paint,&tool);
+            } else for (int i = 0; i < 4; ++i)
                 if (ImGui::MenuItem(workspaces[i], keys[i], static_cast<int>(active_workspace_) == i))
                     set_workspace(static_cast<CharacterStudioWorkspace>(i), &tool);
             ImGui::EndMenu();
@@ -2700,6 +2886,19 @@ void CharacterStudioShell::draw_top_toolbar(
         }
         ImGui::SameLine(0,2);
         if (command("refresh", EditorIcon::refresh, "Refresh characters")) refresh();
+        if (!imported_ || motion_.has_body) {
+            ImGui::BeginDisabled(!tailoring_available());
+            ImGui::PushStyleColor(ImGuiCol_Button,studio::accent);
+            if (ImGui::Button("Tailor")) open_tailoring();
+            ImGui::SameLine(0,4);
+            if (ImGui::Button("Groom")) {
+                try { groom_command({{"action","open"}}); }
+                catch (const std::exception& e) { set_status(e.what(),EditorTone::danger); }
+            }
+            ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            ImGui::SameLine(0,4);
+        }
         if (!imported_) {
             int index = static_cast<int>(active_workspace_);
             ImGui::SetNextItemWidth(175);
@@ -2864,12 +3063,80 @@ void CharacterStudioShell::draw_modals(ICharacterStudioTool& tool) {
     }
 }
 
+void CharacterStudioShell::draw_guides(ImVec2 lo,ImVec2 hi,bool hovered) {
+    auto& state=*groom_;
+    if (!state.overlay || !state.result) return;
+    const auto& sim=*state.result;
+    auto& list=*ImGui::GetWindowDrawList();
+    const auto mouse=ImGui::GetIO().MousePos;
+    const bool picking=hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    float best=64.F;
+    int found=-1,layer=-1;
+    const auto draw=[&](const hair::Guide& line,bool selected) {
+        if (state.solo && int(line.layer)!=state.selected) return;
+        const auto& region=state.design.layers[line.layer];
+        const auto root=sim.model(line.root.point);
+        const auto view=camera_.position()-root;
+        const bool back=glm::dot(view,line.root.normal)<-.08F*glm::length(view);
+        if (line.type==hair::Guide::Type::lock && back && !selected) return;
+        const bool scalp=region.zone==hair::Zone::scalp;
+        const auto color=selected?IM_COL32(255,201,75,255):
+            int(line.layer)!=state.selected?IM_COL32(221,234,255,62):
+            !scalp?IM_COL32(110,231,199,178):
+            line.type==hair::Guide::Type::lock?IM_COL32(98,207,234,119):IM_COL32(255,163,113,204);
+        const bool show=selected || line.type!=hair::Guide::Type::lock || line.id%(scalp?5:2)==0;
+        if (!show && !picking) return;
+        std::optional<ImVec2> previous;
+        for (auto p:line.points) {
+            // Long guides can run around the crown to the far side. Cull the
+            // portion behind the head, independent of the root orientation.
+            const auto origin=(p-sim.center)/sim.radii;
+            const auto eye=(camera_.position()-sim.origin)/sim.mm;
+            const auto dir=hair::unit((eye-p)/sim.radii);
+            const auto nearest=origin-dir*std::min(0.F,glm::dot(origin,dir));
+            if (scalp && glm::dot(origin,dir)<0 && glm::dot(nearest,nearest)<.88F) {
+                previous.reset();
+                continue;
+            }
+            const auto q=project_world_to_screen(sim.model(p),camera_,renderer_.vertical_fov_degrees(),lo,hi);
+            if (q && previous) {
+                if (show) list.AddLine(*previous,*q,color,selected?2.4F:1.F);
+                if (picking) {
+                    const glm::vec2 delta(q->x-previous->x,q->y-previous->y);
+                    const glm::vec2 click(mouse.x-previous->x,mouse.y-previous->y);
+                    const auto residual=click-delta*glm::clamp(glm::dot(click,delta)/
+                        std::max(.0001F,glm::dot(delta,delta)),0.F,1.F);
+                    const float dist=glm::dot(residual,residual);
+                    if (dist<best) { best=dist; found=int(line.id); layer=int(line.layer); }
+                }
+            }
+            if (q && selected) list.AddCircleFilled(*q,2.9F,color);
+            previous=q;
+        }
+    };
+    list.PushClipRect(lo,hi,true);
+    const hair::Guide* active=nullptr;
+    for (const auto& line:sim.guides) {
+        if (int(line.layer)==state.selected && int(line.id)==state.guide) active=&line;
+        else draw(line,false);
+    }
+    if (active) draw(*active,true);
+    list.PopClipRect();
+    if (found>=0) {
+        state.selected=layer;
+        state.guide=found;
+        state.adjustment={};
+    }
+}
+
 void CharacterStudioShell::draw_viewport_panel(
     ICharacterStudioTool& tool,
     CharacterToolFrameActions& actions) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0F, 0.0F));
-    const bool visible = ImGui::Begin("Character Viewport", nullptr,
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    const bool visible = ImGui::Begin(soma_ ? "##SomaViewport" : groom_ ? "##GroomViewport" : "Character Viewport", nullptr,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+        (soma_ || groom_ ? ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoMove : 0));
     ImGui::PopStyleVar();
     if (!visible || ImGui::GetContentRegionAvail().y < 64 || ImGui::GetContentRegionAvail().x < 64) {
         ImGui::End();
@@ -2896,6 +3163,14 @@ void CharacterStudioShell::draw_viewport_panel(
 
     const ImVec2 img_min = ImGui::GetItemRectMin();
     const ImVec2 img_max = ImGui::GetItemRectMax();
+    const auto vp_origin=ImGui::GetMainViewport()->Pos;
+    groom_capture_.min=ImVec2(img_min.x-vp_origin.x,img_min.y-vp_origin.y);
+    groom_capture_.max=ImVec2(img_max.x-vp_origin.x,img_max.y-vp_origin.y);
+    if (groom_capture_.busy && !groom_capture_.panel) {
+        if (groom_) draw_guides(img_min,img_max,false);
+        ImGui::End();
+        return;
+    }
     const bool over_image = ImGui::IsItemHovered();
     if (four_views_) {
         draw_four_views(img_min,img_max);
@@ -2920,7 +3195,7 @@ void CharacterStudioShell::draw_viewport_panel(
     ImGui::SameLine(0,1);
     if (ImGui::SmallButton("Face")) focus_camera_face();
     ImGui::SameLine(0,6);
-    if (ImGui::SmallButton("2 x 2")) set_four_views(true);
+    if (!groom_ && ImGui::SmallButton("2 x 2")) set_four_views(true);
     const auto end_controls = ImGui::GetItemRectMax();
     ImGui::PopStyleColor();
     const bool hovered = over_image && !ImGui::IsMouseHoveringRect(controls, end_controls);
@@ -2949,6 +3224,17 @@ void CharacterStudioShell::draw_viewport_panel(
             orbit_target_ += camera_.up() * (io.MouseDelta.y * pan_scale);
             update_orbit_camera();
         }
+    }
+
+    if (groom_) {
+        draw_guides(img_min,img_max,hovered);
+        ImGui::End();
+        return;
+    }
+    if (soma_) {
+        soma_->overlay(*this,img_min,img_max,hovered);
+        ImGui::End();
+        return;
     }
 
     ViewportInteractionContext vp_ctx{};
@@ -3162,12 +3448,19 @@ void CharacterStudioShell::process_mcp_commands(
         const std::string method = req.value("method", std::string{});
         const Json params = req.contains("params") ? req["params"] : Json::object();
 
-        const auto send_ok = [&](const Json& result) {
+        const bool is_tools_call = (method == "tools/call");
+        const auto send_ok = [&](Json result) {
             if (!id.is_null()) {
+                // Keep native fields for existing clients. Standard MCP clients read text blocks.
+                if (is_tools_call) {
+                    const auto body = result.dump();
+                    if (!result.is_object()) result = Json::object();
+                    result["content"] = Json::array({{{"type", "text"}, {"text", body}}});
+                }
                 write_mcp_response(Json{
                     {"jsonrpc", "2.0"},
                     {"id", id},
-                    {"result", result},
+                    {"result", std::move(result)},
                 });
             }
         };
@@ -3181,14 +3474,20 @@ void CharacterStudioShell::process_mcp_commands(
             }
         };
 
-        const bool is_tools_call = (method == "tools/call");
+        if (method == "notifications/initialized") continue;
+        if (method == "ping") {
+            send_ok(Json::object());
+            continue;
+        }
+        if (is_tools_call && (!params.is_object() || !params.contains("name") || !params["name"].is_string() ||
+                              (params.contains("arguments") && !params["arguments"].is_object()))) {
+            send_err(-32602, "Expected a tool name and an object for arguments.");
+            continue;
+        }
         const std::string call_name = is_tools_call
             ? params.value("name", std::string{})
             : method;
-        const Json call_args =
-            (is_tools_call && params.contains("arguments") && params["arguments"].is_object())
-            ? params["arguments"]
-            : params;
+        const Json call_args = is_tools_call ? params.value("arguments", Json::object()) : params;
 
         if (method == "initialize") {
             send_ok(Json{
@@ -3202,8 +3501,30 @@ void CharacterStudioShell::process_mcp_commands(
         } else if (method == "tools/list") {
             const Json clip_name_schema = {
                 {"type","object"}, {"properties", {{"name", {{"type","string"}}}}}, {"required", {"name"}}};
-            send_ok(Json{{"tools", Json::array({
+            Json tools = Json::array({
                 {{"name", "get_character_summary"}, {"description", "Inspect current character metadata & stats"}},
+                StudioSoma::tool_schema(),
+                groom_schema(),
+                {{"name","tailoring"},{"description","Fit cloth on a template or GNM Body. Actions include open, pattern, recut, fabric, step, grab, pin, pose, weights, learn, fit, bake, remove, cancel, state. Use fabric to set a preset or properties on the current cut (optional panel index). Thickness, lining, fill and quilt pitch in metres, ease as a fraction. Use pose with drape and steps for Bind, Sitting, Arms up, Step, Squat or an animation clip and time. Paint a bone at point via Set/Add/Erase/Smooth or learn weights from a drape. Use material for GNM tint or fabric, slot 0 upper, 1 lower, 2 outer."},
+                  {"inputSchema",{{"type","object"},{"properties",{{"action",{{"type","string"}}},
+                    {"fabric",{{"type","string"}}},{"tint",{{"type","array"},{"minItems",3},{"maxItems",3}}},
+                    {"panel",{{"type","integer"},{"minimum",0}}},{"surface",{{"type","boolean"}}},
+                    {"focus",{{"type","array"},{"minItems",3},{"maxItems",3}}},
+                    {"thickness",{{"type","number"}}},{"lining",{{"type","number"}}},{"fill",{{"type","number"}}},
+                    {"ease",{{"type","number"}}},{"length_ease",{{"type","number"}}},{"quilt",{{"type","number"}}},
+                    {"softness",{{"type","number"}}},{"crease",{{"type","number"}}},
+                    {"stretch",{{"type","number"}}},{"weft",{{"type","number"}}},{"bend",{{"type","number"}}},
+                    {"density",{{"type","number"}}},{"damping",{{"type","number"}}},{"recovery",{{"type","number"}}},
+                    {"style",{{"type","string"}}},{"slot",{{"type","integer"}}},{"steps",{{"type","integer"}}},
+                    {"pose",{{"type","string"}}},{"blend",{{"type","number"}}},{"drape",{{"type","boolean"}}},
+                    {"clip",{{"type","string"}}},{"time",{{"type","number"}}},
+                    {"arm_spread",{{"type","number"},{"minimum",0},{"maximum",30}}},
+                    {"grade",{{"type","boolean"}}},{"heat",{{"type","boolean"}}},{"thickness_map",{{"type","boolean"}}},
+                    {"bone",{{"type",{"integer","string"}}}},{"mode",{{"type","string"}}},
+                    {"strength",{{"type","number"}}},{"reset",{{"type","boolean"}}},{"check",{{"type","boolean"}}},
+                    {"yaw",{{"type","number"}}},{"pitch",{{"type","number"}}},{"zoom",{{"type","number"}}},
+                    {"pattern",{{"type","object"}}},{"point",{{"type","integer"}}},{"target",{{"type",{"array","number"}}}},{"radius",{{"type","number"}}}}},
+                    {"required",{"action"}}}}},
                 {{"name", "list_project_characters"}, {"description", "List editable and skinned project characters"}},
                 {{"name","delete_character"},{"description","Move the saved active character to Trash. Pass its exact active_character path to confirm. Shared game models are only hidden."},
                  {"inputSchema",{{"type","object"},{"properties",{{"path",{{"type","string"}}}}},{"required",{"path"}}}}},
@@ -3231,11 +3552,20 @@ void CharacterStudioShell::process_mcp_commands(
                     {"gain",{{"type","number"},{"minimum",.25},{"maximum",2}}}}},
                     {"required",{"path"}}}}},
                 {{"name", "preview_animation"}, {"description", "Preview a named project clip"}, {"inputSchema", clip_name_schema}},
+                {{"name","import_soma"},{"description","Import a SOMA-30 or SOMA-77 NPZ take. Poll animation_state until ready."},
+                    {"inputSchema",{{"type","object"},{"properties",{{"source",{{"type","string"}}},{"name",{{"type","string"}}}}},{"required",{"source"}}}}},
+                {{"name", "export_soma"}, {"description", "Export selected SOMA take as NPZ. Poll animation_state for soma_output."}},
                 {{"name", "remove_animation"}, {"description", "Remove a clip from this character's list, keeping source files"},
                  {"inputSchema", clip_name_schema}},
                 {{"name", "restore_animation"}, {"description", "Restore a named clip from removed_clips"}, {"inputSchema", clip_name_schema}},
                 {{"name", "set_viewport_layout"}, {"description", "Select one or four synchronized views"}},
-                {{"name", "generate_take"}, {"description", "Generate a new local Kimodo take"}},
+                {{"name", "generate_take"}, {"description", "Generate a local Kimodo SOMA take. Poll animation_state until busy is false and check error."},
+                 {"inputSchema", {{"type","object"}, {"properties",{
+                    {"name",{{"type","string"}}}, {"prompt",{{"type","string"},{"minLength",1}}},
+                    {"model",{{"type","string"},{"enum",{"rp","seed"}}}}, {"seed",{{"type","integer"}}},
+                    {"frames",{{"type","integer"},{"minimum",30},{"maximum",300}}},
+                    {"steps",{{"type","integer"},{"minimum",1},{"maximum",200}}}}},
+                    {"required",{"prompt"}}}}},
                 {{"name", "layer_face"}, {"description", "Layer a saved face take by name on the selected GNM Body motion"}},
                 {{"name", "import_blend"}, {"description", "Import a Human Generator character into the project"}},
                 {{"name", "refresh_blend"}, {"description", "Reload the linked armature from Blender"}},
@@ -3244,7 +3574,9 @@ void CharacterStudioShell::process_mcp_commands(
                 {{"name", "pull_cascadeur"}, {"description", "Import the current edit.casc scene as a separate clip"}},
                 {{"name", "import_cascadeur"}, {"description", "Load edited FBX as a new take"}},
                 {{"name", "save_take"}, {"description", "Save a new clip with optional trimming, speed, loop and in_place"}},
-                {{"name", "load_character"}, {"description", "Open .nanechar.json or .naneasset.json by path, or a package by slug"}},
+                {{"name", "load_character"}, {"description", "Open .nanechar.json or .naneasset.json by path, or a package by slug"},
+                 {"inputSchema", {{"type","object"}, {"properties",{
+                    {"path",{{"type","string"}}}, {"slug",{{"type","string"}}}, {"discard_changes",{{"type","boolean"}}}}}}}},
                 {{"name", "new_character"}, {"description", "Create GNM Body by default, or specify a Studio base_model"}},
                 {{"name", "edit_gnm_body"}, {"description", "Preview updated GNM Body params, then save_character"}},
                 {{"name", "set_workspace_tab"}, {"description", "Switch active workspace (gen|outfit|act|cook)"}},
@@ -3260,12 +3592,35 @@ void CharacterStudioShell::process_mcp_commands(
                     {"action", {{"type","string"}, {"enum",{"undo","redo","clear"}}}}}},
                     {"required",{"layer","action"}}}}},
                 {{"name", "cook_character"}, {"description", "Cook and verify package into project assets/"}},
-                {{"name", "request_quit"}, {"description", "Close studio cleanly"}},
+                {{"name", "request_quit"}, {"description", "Close studio cleanly"},
+                 {"inputSchema", {{"type","object"}, {"properties",{{"discard_changes",{{"type","boolean"}}}}}}}},
                 {{"name", "ai_generate_body"}, {"description", "Generate body proportions, face & skin via AI"}},
                 {{"name", "ai_generate_outfit"}, {"description", "Generate wardrobe & materials via AI"}},
                 {{"name", "ai_generate_acting"}, {"description", "Generate locomotion temperament, voice & dialogue via AI"}},
                 {{"name", "ai_generate_full_character"}, {"description", "Generate full character spec via AI"}},
-            })}});
+            });
+            for (auto& item : tools)
+                if (!item.contains("inputSchema"))
+                    item["inputSchema"] = {{"type", "object"}, {"properties", Json::object()}};
+            send_ok({{"tools", std::move(tools)}});
+        } else if (call_name=="groom") {
+            try { send_ok(groom_command(call_args)); }
+            catch (const std::exception& e) { send_err(-32602,e.what()); }
+        } else if (groom_ && call_name!="get_character_summary" && call_name!="animation_state" &&
+                   !(call_name=="request_quit" && call_args.contains("discard_changes") && call_args.at("discard_changes")==true)) {
+            send_err(-32000,"Bake or cancel the open groom first.");
+        } else if (call_name=="soma_animation") {
+            try { send_ok(soma_command(call_args)); }
+            catch (const std::exception& e) { send_err(-32602,e.what()); }
+        } else if (soma_ && call_name!="get_character_summary" && call_name!="animation_state" &&
+                   !(call_name=="request_quit" && (!soma_->dirty() || (call_args.contains("discard_changes") && call_args.at("discard_changes")==true)))) {
+            send_err(-32000,"Close the SOMA animation editor first.");
+        } else if (call_name=="tailoring") {
+            try { send_ok(tailoring_command(call_args)); }
+            catch (const std::exception& e) { send_err(-32602,e.what()); }
+        } else if (tailoring_ && call_name!="get_character_summary" && call_name!="animation_state" &&
+                   !(call_name=="request_quit" && call_args.contains("discard_changes") && call_args.at("discard_changes")==true)) {
+            send_err(-32000,"Bake or cancel the open pattern first.");
         } else if (package_dirty_ &&
                    (call_name == "load_character" || call_name == "new_character" || call_name == "request_quit") &&
                    (!call_args.contains("discard_changes") || call_args["discard_changes"] != true)) {
@@ -3319,7 +3674,7 @@ void CharacterStudioShell::process_mcp_commands(
             motion_.set_removed(*this,call_args["name"].get<std::string>(),call_name=="remove_animation");
             if (motion_.last_error.empty()) send_ok(motion_.summary(*this));
             else send_err(-32000,motion_.last_error);
-        } else if (call_name == "preview_animation" || call_name == "generate_take" || call_name == "layer_face" ||
+        } else if (call_name == "preview_animation" || call_name == "generate_take" || call_name == "layer_face" || call_name=="export_soma" || call_name=="import_soma" ||
                    call_name == "export_cascadeur" || call_name == "import_blend" ||
                    call_name == "pull_cascadeur" || call_name == "import_cascadeur" || call_name == "save_take") {
             try {
@@ -3333,6 +3688,11 @@ void CharacterStudioShell::process_mcp_commands(
                     else if (std::ranges::find(preview_clips_,name,&AnimationClip::name)!=preview_clips_.end())
                         motion_.select(*this,{name,{{"action","embedded"}}});
                     else throw std::runtime_error("Clip not found");
+                } else if (call_name=="import_soma") {
+                    if(!soma::supported(active_skeleton())) throw std::runtime_error("Choose a SOMA character.");
+                    motion_.start(*this,{{"action","npz"},{"name",name},{"source",call_args.at("source").get<std::string>()}});
+                } else if (call_name == "export_soma") {
+                    motion_.start(*this,{{"action","export_soma"},{"name",motion_.current}});
                 } else if (call_name == "layer_face") {
                     motion_.layer_face(*this,name);
                 } else if (call_name == "save_take") {
@@ -3377,7 +3737,8 @@ void CharacterStudioShell::process_mcp_commands(
                 }
                 summary = {
                     {"slug", motion_.has_body ? package_.identity.slug : doc.name}, {"display_name", package_.identity.display_name},
-                    {"workspace", motion_.has_body ? "gnm_body" : "imported"}, {"character_path", path_utf8(character_path_)},
+                    {"workspace", motion_.page == StudioPanel::wardrobe ? "outfit" : motion_.has_body ? "gnm_body" : "imported"},
+                    {"character_path", path_utf8(character_path_)},
                     {"project_directory", path_utf8(project_directory_)}, {"pose_path", path_utf8(doc.pose_path)},
                     {"vertex_count", doc.vertex_count}, {"triangle_count", doc.triangle_count},
                     {"bone_count", doc.skeleton.bones.size()}, {"submesh_count", doc.parts.size()},
@@ -3550,20 +3911,22 @@ void CharacterStudioShell::process_mcp_commands(
                 {"slug", package_.identity.slug},
                 {"path", character_path_.generic_string()},
             });
-        } else if (imported_ && call_name != "save_character" && call_name != "request_quit") {
+        } else if (imported_ && call_name != "save_character" && call_name != "request_quit" &&
+                   !(motion_.has_body && call_name == "set_workspace_tab")) {
             send_err(-32601, "This operation is unavailable on a cooked model. Open a .nanechar.json package.");
         } else if (call_name == "set_workspace_tab") {
             const std::string tab_str = call_args.contains("workspace")
                 ? call_args.value("workspace", std::string{})
                 : call_args.value("tab", std::string{});
             const auto parsed = parse_character_studio_workspace(tab_str);
-            if (!parsed) {
+            if (!parsed || (imported_ && *parsed != CharacterStudioWorkspace::anatomy_groom &&
+                            *parsed != CharacterStudioWorkspace::wardrobe_paint)) {
                 send_err(-32602, "Unknown workspace tab: " + tab_str);
                 continue;
             }
             set_workspace(*parsed, &tool);
             send_ok(Json{
-                {"workspace", std::string(to_token(active_workspace_))},
+                {"workspace", std::string(to_token(*parsed))},
             });
         } else if (call_name == "save_character") {
             std::string err;

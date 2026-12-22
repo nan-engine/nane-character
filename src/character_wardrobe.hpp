@@ -81,6 +81,8 @@ struct WardrobeModelTexture {
 
 [[nodiscard]] WardrobeModelTexture wardrobe_model_texture(WardrobeModel id);
 
+void paint_tailored_cloth(const CharacterPackage&, const CharacterSubmeshBuild&, BakedPbrTextureSet&);
+
 struct WardrobeSlotMesh {
     std::vector<WardrobeModelPatch> patches{};
     std::vector<CookedModelVertex> vertices{};

@@ -1,5 +1,6 @@
 #include "character_studio_shell.hpp"
 #include "character_gnm_head.hpp"
+#include "hair_bake.hpp"
 #include "imported_publication.hpp"
 #include "studio_widgets.hpp"
 #include <algorithm>
@@ -177,6 +178,23 @@ Path unique_folder(const Path& root, const Path& base, const std::string& name) 
         if (fs::create_directory(folder)) return folder;
     }
     throw std::runtime_error("Choose a different name.");
+}
+soma::Extension take_extension(const Json& settings, const Path& base, const AnimationClip& clip,
+                               const CookedSkeletonAsset& rig) {
+    if (!soma::supported(rig)) return {};
+    soma::Extension data;
+    data.contacts=field(settings,"soma_contacts");
+    const auto frames=1+std::round(clip.duration_seconds*clip.ticks_per_second);
+    if (!data.contacts.empty() && (data.contacts.size()>soma::max_frames ||
+        float(data.contacts.size())!=frames ||
+        !std::ranges::all_of(data.contacts,[](char v){return soma::contact_bits(v)>=0;})))
+        throw std::runtime_error("Invalid SOMA contact data.");
+    if (!base.empty() && settings.is_object() && settings.value("soma77",false)) {
+        if (!inside(base,base/"soma77.f32")) throw std::runtime_error("Invalid SOMA-77 take folder.");
+        data.rotations=soma::read_detail(base/"soma77.f32");
+        if (float(data.rotations.size())!=frames) throw std::runtime_error("SOMA-77 take lengths disagree.");
+    } else data.rotations=soma::recover_detail(clip,rig);
+    return data;
 }
 struct HandleDeleter {
     void operator()(HANDLE h) const noexcept { if (h) CloseHandle(h); }
@@ -615,6 +633,8 @@ void StudioMotion::body_panel(CharacterStudioShell& s, bool properties) {
                 reset.skin=p.skin;
                 reset.hair=p.hair;
                 reset.eyes=p.eyes;
+                reset.base_top=p.base_top;
+                reset.base_bottom=p.base_bottom;
                 p=reset;
                 apply=true;
             }
@@ -912,6 +932,7 @@ void StudioMotion::attach(CharacterStudioShell& s) {
     takes.clear();
     removed.clear();
     last_export.clear();
+    last_soma.clear();
     exchanges.clear();
     rigs.clear();
     const auto& root = s.project_directory_;
@@ -1132,6 +1153,42 @@ bool StudioMotion::start(CharacterStudioShell& s, Json request) {
         if (!shape && !face && action != "install" && action != "blend") request["bones"] = bones_json(s.active_skeleton());
         if (has_body && (action=="generate" || action=="npz" || action=="keys"))
             request["gnm_hip_m"]=s.active_skeleton().bones.front().local_bind_translation.y;
+        if (action=="export_soma") {
+            const auto& rig=s.active_skeleton();
+            if (!soma::supported(rig) || current.empty() || field(info,"action")=="face_video")
+                throw std::runtime_error("Select a SOMA body take to export.");
+            const auto clip=body_preview(rig,false);
+            const auto doc=soma::unbake(rig,clip);
+            const auto extra=trimmed_soma(clip);
+            request["fps"]=std::clamp(float(doc.count()-1)/doc.duration,1.f,480.f);
+            request["loop"]=doc.loop;
+            request["soma_contacts"]=extra.contacts.empty()?soma::bake(doc,rig,clip).extension.contacts:extra.contacts;
+            if (!extra.rotations.empty()) {
+                soma::write_detail(dir/"soma77.f32",extra.rotations);
+                request["soma77"]=true;
+            }
+            if (has_body) request["gnm_hip_m"]=rig.bones.front().local_bind_translation.y;
+            auto pose=std::make_unique<SkeletonPose>();
+            std::ofstream stream(dir/"soma.f32",std::ios::binary);
+            for (int i=0;i<doc.count();++i) {
+                sample_animation_clip(rig,clip,doc.time(i),false,*pose);
+                const auto p=pose->local[0].translation;
+                std::array<float,3+4*soma::joints> data{p.x,p.y,p.z};
+                for (int b=0;b<soma::joints;++b) {
+                    const auto& v=pose->local[b];
+                    if (b && glm::distance(v.translation,rig.bones[b].local_bind_translation)>.0001f)
+                        throw std::runtime_error("SOMA NPZ supports translation on Hips only. Keep this take as Nane animation.");
+                    const auto q=v.rotation;
+                    data[3+4*b]=q.x;
+                    data[4+4*b]=q.y;
+                    data[5+4*b]=q.z;
+                    data[6+4*b]=q.w;
+                }
+                stream.write(reinterpret_cast<const char*>(data.data()),sizeof(data));
+            }
+            stream.close();
+            if (!stream) throw std::runtime_error("Could not write the SOMA pose stream.");
+        }
         if (action == "export") {
             const auto& clips = s.preview_clips_;
             const auto it = std::ranges::find(clips,s.preview_clip(),&AnimationClip::name);
@@ -1181,10 +1238,16 @@ void StudioMotion::select(CharacterStudioShell& s, const Take& take) {
                 throw std::runtime_error(error);
             s.preview_facial_ = {};
         } else clip = load_take(path(field(take.job,"source")),s.active_skeleton());
+        auto settings = take.job.contains("settings") ? take.job.at("settings") : Json::object();
+        if (!settings.is_object()) settings = Json::object();
+        const auto base=action=="file" ? path(field(take.job,"source")).parent_path() : Path{};
+        auto data=take_extension(settings,base,clip,s.active_skeleton());
+        if (!base.empty() && settings.value("soma77",false))
+            soma::apply_detail(clip,s.active_skeleton(),data.rotations);
         original = std::move(clip);
+        soma_data=std::move(data);
         current = take.label;
-        info = take.job.contains("settings") ? take.job.at("settings") : Json::object();
-        if (!info.is_object()) info = Json::object();
+        info = std::move(settings);
         first = 0;
         last = original.duration_seconds;
         speed = 1;
@@ -1243,12 +1306,20 @@ void StudioMotion::update_preview(CharacterStudioShell& s) {
         s.bind_pose_override_ = false;
         return;
     }
+    auto& clip=clips.emplace_back(body_preview(skeleton,in_place));
+    s.set_preview_clip(clip.name);
+    s.set_preview_time(0.f);
+    s.preview_matching_ = false;
+    s.bind_pose_override_ = false;
+}
+
+AnimationClip StudioMotion::body_preview(const CookedSkeletonAsset& skeleton,bool stationary) {
     // A change in detail tier or hair can move the morph block in the rig.
     for (auto& track : original.tracks)
         track.bone_index = skeleton.find_bone_index(track.bone_name);
-    auto& clip = clips.emplace_back();
+    AnimationClip clip;
     clip.name = "Preview / " + current;
-    clip.ticks_per_second = std::clamp(original.ticks_per_second,1.f,240.f) * speed;
+    clip.ticks_per_second = std::clamp(original.ticks_per_second,1.f,480.f) * speed;
     clip.duration_seconds = (last-first)/speed;
     clip.looping = loop;
     for (auto event : original.events) if (event.time_seconds>=first && event.time_seconds<=last) {
@@ -1282,17 +1353,88 @@ void StudioMotion::update_preview(CharacterStudioShell& s) {
         }
         trim(track.rotations,t.rotations,a.local[idx].rotation,b.local[idx].rotation);
         trim(track.scales,t.scales,a.local[idx].scale,b.local[idx].scale);
-        if (in_place && !t.bone_name.starts_with("morph:") &&
+        if (stationary && !t.bone_name.starts_with("morph:") &&
             (t.bone_name=="Hips" || t.bone_name=="Pelvis" || skeleton.bones[idx].parent_index<0))
             for (auto& k : t.translations) {
                 k.value.x = skeleton.bones[idx].local_bind_translation.x;
                 k.value.z = skeleton.bones[idx].local_bind_translation.z;
             }
     }
-    s.set_preview_clip(clip.name);
-    s.set_preview_time(0.f);
-    s.preview_matching_ = false;
-    s.bind_pose_override_ = false;
+    return clip;
+}
+
+soma::Extension StudioMotion::trimmed_soma(const AnimationClip& clip) const {
+    if (soma_data.rotations.empty() && soma_data.contacts.empty()) return {};
+    const auto intervals=std::round(clip.duration_seconds*clip.ticks_per_second);
+    if (!(intervals>=0 && intervals<soma::max_frames && original.duration_seconds>0))
+        throw std::runtime_error("Trim the SOMA motion before saving.");
+    return soma_data.slice(first/original.duration_seconds,last/original.duration_seconds,std::max(1,int(intervals))+1);
+}
+
+StudioMotion::Path StudioMotion::layers_path() const {
+    const auto take=std::ranges::find(takes,current,&Take::label);
+    if (take==takes.end() || !current.starts_with("Saved / ") || field(info,"action")!="soma_layers") return {};
+    const auto p=path(field(take->job,"source")).parent_path()/"layers.soma.json";
+    return inside(directory,p) ? p : Path{};
+}
+
+AnimationClip StudioMotion::match_source(const CharacterStudioShell& s,const std::string& name,
+                                         soma::Extension& extra) const {
+    if (!removed.contains(name)) {
+        const auto take=std::ranges::find(takes,name,&Take::label);
+        if (take!=takes.end() && field(take->job,"action")=="file") {
+            const auto file=path(field(take->job,"source"));
+            auto clip=load_take(file,s.active_skeleton());
+            extra=take_extension(take->job.value("settings",Json::object()),file.parent_path(),clip,s.active_skeleton());
+            if (has_body && take->job.contains("settings")) {
+                const auto& settings=take->job.at("settings");
+                if (settings.contains("gnm_hip_m") && settings.at("gnm_hip_m").is_number())
+                    for (auto& t:clip.tracks) if (t.bone_index==0) for (auto& k:t.translations)
+                        k.value.y+=s.active_skeleton().bones[0].local_bind_translation.y-settings.at("gnm_hip_m").get<float>();
+            }
+            return clip;
+        }
+        const auto clip=std::ranges::find(s.preview_clips_,name,&AnimationClip::name);
+        if (clip!=s.preview_clips_.end() && !name.starts_with("Preview / ")) {
+            extra=take_extension(Json::object(),{},*clip,s.active_skeleton());
+            return *clip;
+        }
+    }
+    throw std::runtime_error("Select a body clip or save the incoming take in the library first.");
+}
+
+std::string StudioMotion::save_layers(CharacterStudioShell& s,const StudioSoma& editor) {
+    const std::string name=editor.name.data();
+    if (directory.empty() || name.find_first_not_of(" \t\r\n")==std::string::npos)
+        throw std::runtime_error("Choose a project character and enter a take name.");
+    auto clip=editor.result.clip;
+    clip.name=name;
+    Json settings={{"action","soma_layers"},{"name",name},{"source_clip",editor.label},
+        {"loop",clip.looping},{"in_place",false},{"fps",clip.ticks_per_second},{"frames",editor.state.doc.count()}};
+    if (has_body) settings["gnm_hip_m"]=s.active_skeleton().bones.front().local_bind_translation.y;
+    const auto folder=unique_folder(s.project_directory_,directory,name);
+    const auto target=folder/"take.naneanim";
+    try {
+        settings["soma_contacts"]=editor.result.extension.contacts;
+        if (!editor.result.extension.rotations.empty()) {
+            soma::write_detail(folder/"soma77.f32",editor.result.extension.rotations);
+            settings["soma77"]=true;
+        }
+        soma::write_document(folder/"layers.soma.json",editor.state.doc,s.active_skeleton());
+        write(folder/"settings.json",settings);
+        std::string error;
+        if (!write_cooked_anim_file(folder/"take.pending",clip,error)) throw std::runtime_error(error);
+        static_cast<void>(load_take(folder/"take.pending",s.active_skeleton()));
+        fs::rename(folder/"take.pending",target);
+    } catch (...) {
+        std::error_code ec;
+        for (auto f:{"take.pending","settings.json","layers.soma.json","soma77.f32"}) fs::remove(folder/f,ec);
+        fs::remove(folder,ec);
+        throw;
+    }
+    const auto label="Saved / "+utf8(folder.filename());
+    takes.insert(takes.begin(),Take{label,{{"action","file"},{"source",utf8(target)},{"settings",settings}}});
+    return label;
 }
 
 void StudioMotion::save_copy(CharacterStudioShell& s) {
@@ -1309,9 +1451,16 @@ void StudioMotion::save_copy(CharacterStudioShell& s) {
             clip = s.preview_clips_.back();
         }
         clip.name = title.data();
+        const auto extra=trimmed_soma(clip);
         const auto folder = unique_folder(s.project_directory_,directory,clip.name);
         std::string error;
         auto settings = info;
+        if (!extra.contacts.empty()) settings["soma_contacts"]=extra.contacts;
+        if (!extra.rotations.empty()) {
+            settings["soma77"]=true;
+            soma::write_detail(folder/"soma77.f32",extra.rotations);
+        }
+        if (field(settings,"action")=="soma_layers") settings["action"]="file";
         if (has_body && settings.contains("gnm_hip_m"))
             settings["gnm_hip_m"]=s.active_skeleton().bones.front().local_bind_translation.y;
         settings.update({{"source_clip",current},{"name",clip.name},{"first",first},{"last",last},
@@ -1357,8 +1506,45 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
             const auto generated = work/"portrait/body.naneasset.json";
             if (slug.empty()) {
                 if (!has_body || !s.imported_) throw std::runtime_error("Reopen the GNM body first.");
-                fs::rename(generated,work/"portrait/studio.naneasset.json");
-                fs::rename(work/"portrait",work/"graft");
+                const auto groom=hair::body_design(s.imported_->root/path(s.imported_->model));
+                auto garments=tailoring::load_gnm_outfit(s.imported_->root/path(s.imported_->model),
+                    unsigned(s.imported_->skeleton.bones.size()));
+                if (garments.empty()) {
+                    fs::rename(generated,work/"portrait/studio.naneasset.json");
+                    fs::rename(work/"portrait",work/"graft");
+                } else {
+                    // A base layer color edit must not re-simulate an existing fit.
+                    auto shape_params=request.at("params");
+                    shape_params["base_top"]=body.base_top;
+                    shape_params["base_bottom"]=body.base_bottom;
+                    if (shape_params!=Json(body)) {
+                        auto loaded=load_cooked_model_asset(generated.parent_path(),generated.filename());
+                        if (!loaded) throw std::runtime_error(loaded.error().message);
+                        tailoring::Simulation sim;
+                        sim.set_body(tailoring::mannequin(loaded.value()));
+                        // Fit inside out so a resized shell sees the new
+                        // surfaces beneath it, irrespective of save order.
+                        for (auto slot:{1u,0u,2u}) for (auto& g:garments) {
+                            if (g.pattern.slot!=slot) continue;
+                            auto pattern=g.pattern;
+                            tailoring::resize(pattern,sim.body().height);
+                            sim.layers(garments,slot);
+                            sim.reset(pattern,&g);
+                            for (int i=0;i<48;++i) sim.step(pattern);
+                            if (g.hand_weights) {
+                                g.pattern=std::move(pattern);
+                                g.sheet=sim.sheet();
+                            } else g=sim.bake(pattern);
+                        }
+                    }
+                    tailoring::stage_gnm(generated,work/"graft",garments);
+                }
+                if (groom) {
+                    // New topology and fitted clothes need fresh attachments.
+                    // Keep the previous revision alive until every stage succeeds.
+                    fs::rename(work/"graft",work/"ungroomed");
+                    hair::stage_body(work/"ungroomed/studio.naneasset.json",work/"graft",groom);
+                }
                 preview_import(s,work/"graft/studio.naneasset.json",true);
                 s.gnm_edit_dir_=std::move(workspace);
                 imported_head_dirty=true;
@@ -1447,6 +1633,11 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
             notice = "Imported " + label + " / SOMA-30";
         } else if (!same) {
             throw std::runtime_error("The character changed. Select the take again.");
+        } else if (action=="export_soma") {
+            const auto out=unique_folder(s.project_directory_,directory,"soma_"+field(request,"name"));
+            fs::copy_file(work/"motion.npz",out/"motion.npz");
+            last_soma=out/"motion.npz";
+            notice="Saved "+utf8(last_soma.lexically_relative(s.project_directory_));
         } else if (action == "export") {
             const auto out = unique_folder(s.project_directory_,directory,"cascadeur_"+field(request,"name"));
             fs::copy_file(work/"edit.fbx",out/"edit.fbx");
@@ -1465,6 +1656,12 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
         } else {
             const auto take_file = work/"take.naneanim";
             auto name = field(request,"name");
+            if(action=="npz" || action=="generate") {
+                auto& settings=action=="npz" ? request["settings"] : request;
+                if (!settings.is_object()) settings=Json::object();
+                if(result.contains("soma_contacts")) settings["soma_contacts"]=result.at("soma_contacts");
+                if(result.value("soma77",false)) settings["soma77"]=true;
+            }
             if (action == "generate" || action == "return" || action == "pull" || action == "face_video") {
                 if (action == "face_video") {
                     AnimationClip checked;
@@ -1475,6 +1672,7 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
                 } else static_cast<void>(load_take(take_file,s.active_skeleton()));
                 const auto out = unique_folder(s.project_directory_,directory,name);
                 if (file(work/"source.npz")) fs::copy_file(work/"source.npz",out/"source.npz");
+                if (result.value("soma77",false)) fs::copy_file(work/"soma77.f32",out/"soma77.f32");
                 if (action == "return") fs::copy_file(path(field(request,"source")),out/"edited.fbx");
                 if (action == "pull") fs::copy_file(work/"edited.fbx",out/"edited.fbx");
                 request.erase("model_path");
@@ -1553,6 +1751,7 @@ void StudioMotion::sync_selection(CharacterStudioShell& s) {
     if (!current.empty()) assign(title,"new_take");
     current.clear();
     original = {};
+    soma_data={};
     info = Json::object();
 }
 
@@ -1606,7 +1805,10 @@ void StudioMotion::bind_imported_head(CharacterStudioShell& s, const Path& asset
     has_body = false;
     if (meta.contains("gnm_body")) {
         try {
-            body_edit = body = meta.at("gnm_body").get<Body>();
+            auto saved = meta.at("gnm_body");
+            if (!saved.contains("base_top")) saved["base_top"]=Body{}.base_top;
+            if (!saved.contains("base_bottom")) saved["base_bottom"]=Body{}.base_bottom;
+            body_edit = body = saved.get<Body>();
             has_body = true;
         } catch (const Json::exception&) {
             last_error = "Invalid GNM Body parameters. Shape editing is disabled.";
@@ -1624,6 +1826,16 @@ void StudioMotion::bind_imported_head(CharacterStudioShell& s, const Path& asset
         }
     } else graft_base = asset;
     has_portrait=has_body && meta.contains("gnm_portrait");
+    s.garment_tints_ = {};
+    if (has_body && s.imported_ && meta.contains("studio_tailoring")) {
+        try {
+            const auto clothes = tailoring::load_gnm_outfit(asset,tailoring::Id(s.imported_->skeleton.bones.size()));
+            for (const auto& item : clothes)
+                s.garment_tints_.at(item.pattern.slot) = item.pattern.panels.at(0).fabric.color;
+        } catch (const std::exception& e) {
+            last_error = e.what();
+        }
+    }
     sync_identity(has_portrait ? asset : s.package_.gnm_head);
 }
 
@@ -2123,6 +2335,32 @@ void StudioMotion::draw_generation(CharacterStudioShell& s) {
 
 void StudioMotion::animations(CharacterStudioShell& s) {
     ImGui::BeginDisabled(process != nullptr);
+    const bool soma_rig=soma::supported(s.active_skeleton());
+    if (soma_rig) {
+        if (ImGui::Button("New SOMA animation...")) ImGui::OpenPopup("Create animation");
+        if (ImGui::BeginPopup("Create animation")) {
+            ImGui::InputInt("Frames",&new_frames);
+            ImGui::InputInt("FPS",&new_rate);
+            if (ImGui::Button("Start from bind pose")) {
+                try {
+                    s.soma_command({{"action","new"},{"frames",new_frames},{"fps",new_rate}});
+                    ImGui::CloseCurrentPopup();
+                } catch (const std::exception& e) { last_error=e.what(); }
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine();
+        const bool resume=field(info,"action")=="soma_layers";
+        ImGui::BeginDisabled(current.empty() || field(info,"action")=="face_video");
+        ImGui::PushStyleColor(ImGuiCol_Button,studio::accent);
+        if (ImGui::Button(resume ? "Open layers" : "Unbake & edit",{-1,0})) {
+            try { s.soma_command({{"action",resume ? "open" : "unbake"}}); }
+            catch (const std::exception& e) { last_error=e.what(); }
+        }
+        ImGui::PopStyleColor();
+        ImGui::EndDisabled();
+        ImGui::Separator();
+    } else ImGui::TextDisabled("SOMA editor requires a SOMA-30 rig.");
     if (ImGui::Checkbox("Kimodo",&enabled)) remember();
     if (enabled) {
         ImGui::SameLine();
@@ -2199,11 +2437,27 @@ void StudioMotion::animations(CharacterStudioShell& s) {
             else select(s,{label,{{"action",ext == ".npz" ? "npz" : "file"},{"source",utf8(p)},{"name",label}}});
         }
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Export FBX")) start(s,{{"action","export"},{"name",s.preview_clip()},{"open",false}});
-    ImGui::SameLine();
-    if (ImGui::Button("Cascadeur")) start(s,{{"action","export"},{"name",s.preview_clip()},{"open",true}});
-    if (!last_export.empty()) {
+    if (soma_rig) {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(current.empty() || field(info,"action")=="face_video");
+        if (ImGui::Button("Export SOMA NPZ")) start(s,{{"action","export_soma"},{"name",current}});
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("SOMA-30/77 rotations with root travel and foot contacts.");
+        ImGui::EndDisabled();
+        if (!last_soma.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Open folder##soma")) {
+                try { open_external(last_soma.parent_path()); }
+                catch (const std::exception& e) { last_error=e.what(); }
+            }
+        }
+    }
+    const bool external=!soma_rig || ImGui::CollapsingHeader("FBX / Cascadeur");
+    if (external) {
+        if (ImGui::Button("Export FBX")) start(s,{{"action","export"},{"name",s.preview_clip()},{"open",false}});
+        ImGui::SameLine();
+        if (ImGui::Button("Cascadeur")) start(s,{{"action","export"},{"name",s.preview_clip()},{"open",true}});
+    }
+    if (external && !last_export.empty()) {
         ImGui::SetNextItemWidth(-1);
         if (ImGui::BeginCombo("##exchange",utf8(last_export.parent_path().filename()).c_str())) {
             for (const auto& f : exchanges)
@@ -2316,6 +2570,10 @@ void StudioMotion::properties(CharacterStudioShell& s) {
         ImGui::InputText("##name",title.data(),title.size());
         ImGui::SameLine();
         if (ImGui::Button("Save as copy",{-1,0})) save_copy(s);
+        if (field(info,"action")=="soma_layers" && ImGui::Button("Unbake trimmed copy",{-1,0})) {
+            try { s.soma_command({{"action","unbake"}}); }
+            catch (const std::exception& e) { last_error=e.what(); }
+        }
         if (field(info, "action") == "face_video") {
             auto i = std::ranges::find(takes, current, &Take::label);
             if (!s.imported_ && i != takes.end()) {
@@ -2358,7 +2616,9 @@ StudioMotion::Json StudioMotion::summary(const CharacterStudioShell& s) const {
         if (!clip.name.starts_with("Preview / ") && !removed.contains(clip.name)) labels.push_back(clip.name);
     for (auto& item : takes) if (!removed.contains(item.label)) labels.push_back(item.label);
     return {{"clips",labels},{"removed_clips",removed},{"selected",current},{"playing",!s.preview_paused_},{"time",s.preview_time_},
-        {"busy",bool(process)},{"generating",generating()},
+        {"busy",bool(process)},{"generating",generating()},{"soma_output",utf8(last_soma)},
+        {"soma_joints",soma::supported(s.active_skeleton())?(soma_data.rotations.empty()?30:77):0},
+        {"soma_contacts",soma_data.contacts.size()},
         {"face_models",{{"gnm",gnm_ready},{"gnm_body",body_ready},{"gmr",gmr_ready},{"glr_small",glr_ready}}},
         {"gnm_body",has_body ? Json(body) : Json(nullptr)},{"document",utf8(s.character_path_)},
         {"gnm_portrait",has_portrait},

@@ -4,11 +4,13 @@ import os
 from pathlib import Path
 import sys
 import numpy as np
-from scipy.spatial.transform import Rotation
 import torch
 from huggingface_hub import snapshot_download, hf_hub_download
 from kimodo import load_model
 from kimodo.tools import seed_everything
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import soma_npz
 
 name, folder, action = sys.argv[1:]
 if not torch.cuda.is_available():
@@ -29,7 +31,11 @@ with torch.inference_mode():
                    num_samples=1, multi_prompt=True, post_processing=False, return_numpy=True)
 p = output['root_positions'][0]
 r = output['local_rot_mats'][0]
-if r.shape[1] == 77:
-    r = model.skeleton.from_SOMASkeleton77(torch.from_numpy(r)).cpu().numpy()
-q = Rotation.from_matrix(r.reshape(-1, 3, 3)).as_quat().reshape(len(p), 30, 4)
-np.savez_compressed('source.npz', root_positions=p, local_rotations_xyzw=q)
+# Preserve the model's full output. Only the compatibility quaternion array
+# follows the reduced body order used by previous Studio releases.
+if r.shape not in ((len(p), 30, 3, 3), (len(p), 77, 3, 3)):
+    raise ValueError('Expected SOMA-30 or SOMA-77 output')
+q = soma_npz.matrices_to_xyzw(r[:, soma_npz.BODY] if r.shape[1] == 77 else r)
+details = {key: output[key][0] for key in ('foot_contacts', 'global_rot_mats', 'posed_joints',
+           'smooth_root_pos', 'global_root_heading') if output.get(key) is not None}
+np.savez_compressed('source.npz', root_positions=p, local_rot_mats=r, local_rotations_xyzw=q, **details)

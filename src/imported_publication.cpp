@@ -1,6 +1,7 @@
 #include "imported_publication.hpp"
 
 #include "imported_character.hpp"
+#include "hair_bake.hpp"
 #include "studio_asset_publication.hpp"
 
 #include <fstream>
@@ -56,7 +57,8 @@ void validate(const Path& model) {
 
 // Mirror only the dependencies of this model. A folder may contain the
 // whole cast, with shared textures and animations. Never move that folder.
-void snapshot(const Path& model,const Path& to) {
+void snapshot(const Path& model,const Path& to,std::optional<std::size_t> base_materials = {},
+              bool replace_groom = false) {
     const auto from = model.parent_path();
     const auto meta = read_json(model);
     std::set<Path> files;
@@ -67,11 +69,21 @@ void snapshot(const Path& model,const Path& to) {
         fs::create_directories((to/ref).parent_path());
         fs::copy_file(from/ref,to/ref);
     };
-    copy(model.filename());
-    for (const auto* key : {"mesh","skeleton","morphs"})
+    if (!base_materials) copy(model.filename());
+    if (meta.contains("studio_groom") && meta.at("studio_groom").value("skin_base",false))
+        copy("groom_source_skin.png");
+    if (meta.contains("studio_groom") && meta.at("studio_groom").value("roughness_base",false))
+        copy("groom_source_roughness.png");
+    for (const auto* key : {"mesh","skeleton","morphs"}) {
+        if (base_materials && std::string_view(key)!="morphs") continue;
         if (meta.contains(key)) copy(relative(meta.at(key).get<std::string>()));
+    }
+    std::size_t i=0;
     for (const auto& mat : meta.at("materials")) {
+        if (base_materials && i++>=*base_materials) break;
         const auto name = relative(mat.get<std::string>());
+        if (replace_groom && (name=="groom.nanematerial.json" || name=="groom_roots.nanematerial.json"))
+            continue;
         copy(name);
         const auto material = read_json(to/name);
         if (!material.contains("textures")) continue;
@@ -93,6 +105,13 @@ void snapshot(const Path& model,const Path& to) {
 Json runtime_metadata(const Path& stage, const Path& model, std::vector<Path>& entries) {
     const auto folder = model.parent_path();
     auto doc = read_json(stage/model);
+    hair::compact_body(stage/model,doc);
+    if (doc.contains("studio_groom") && doc.at("mesh")=="_game/body.nanemesh") {
+        entries.push_back(folder/"_game/body.nanemesh");
+        entries.push_back(folder/"_game/body.naneskin");
+    }
+    doc.erase("studio_tailoring");
+    doc.erase("studio_groom");
     auto rebase = [&](Json& ref) { ref = generic(folder/relative(ref.get<std::string>())); };
     for (auto* key : {"mesh","skeleton","morphs"})
         if (doc.contains(key)) rebase(doc.at(key));
@@ -114,6 +133,10 @@ Json runtime_metadata(const Path& stage, const Path& model, std::vector<Path>& e
     return doc;
 }
 } // namespace
+
+void snapshot_gnm_base(const Path& model, const Path& to,std::size_t materials,bool replace_groom) {
+    snapshot(model,to,materials,replace_groom);
+}
 
 void publish_imported_model(const Path& assets, const Path& document,
                             const Json& previous, Json& next) {

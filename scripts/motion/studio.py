@@ -12,6 +12,7 @@ sys.path.insert(0, str(HERE))
 import kimodo_runtime as runtime
 os.environ['OPENBLAS_NUM_THREADS'] = '1'
 import numpy as np
+import soma_npz
 
 SOMA = json.loads((HERE / 'soma30.json').read_text())
 LEGACY = ['hips', 'chest', 'head', 'L_shoulder', 'L_elbow', 'L_hand', 'R_shoulder', 'R_elbow',
@@ -62,6 +63,38 @@ def support_feet(bones, p, q):
     p[:, 1] -= floor
 
 
+def arm_correction(bones, lowered, fitted, baked):
+    correction = np.zeros((30, 4))
+    correction[:, 3] = 1
+    for arm, sign in [(11, 1), (17, -1)]:
+        angle = sign * (1 if lowered else -1) * np.pi / 4
+        if fitted:
+            x, y, _ = bones[arm+1]['offset']
+            angle = sign * .5 * (np.arctan2(-y, abs(x)) - (np.pi/2 if baked else 0.))
+        correction[arm:arm+5] = (0, 0, np.sin(angle), np.cos(angle))
+    return correction[np.maximum(SOMA['parent'], 0)], correction
+
+
+def export_soma(job):
+    bones = job['bones'][:30]
+    if ([b['name'] for b in bones] != SOMA['names'] or [b['parent'] for b in bones] != SOMA['parent']):
+        raise ValueError('Expected the SOMA-30 hierarchy')
+    values = np.fromfile('soma.f32', dtype='<f4').reshape(-1, 123).astype(float)
+    if not 2 <= len(values) <= 18000 or not np.isfinite(values).all() or not 1 <= job['fps'] <= 480:
+        raise ValueError('Invalid pose samples')
+    offsets = np.asarray([b['offset'] for b in bones])
+    p = values[:, :3].copy()
+    q = normalize(values[:, 3:].reshape(-1, 30, 4))
+    fitted = 'gnm_hip_m' in job
+    lowered = abs(offsets[12, 1]) > abs(offsets[12, 0])
+    if fitted or lowered:
+        parent, correction = arm_correction(bones, lowered, fitted, False)
+        q = normalize(product(product(parent, q), correction * [-1, -1, -1, 1]))
+    p[:, 1] += 1.04 - offsets[0, 1]
+    soma_npz.encode(job, p, q, offsets)
+    return {}
+
+
 def retarget(job, p, q, baked):
     """Convert absolute joint orientations between the T and lowered-arm bind spaces."""
     bones = job['bones']
@@ -78,19 +111,11 @@ def retarget(job, p, q, baked):
     # used by packed game keys. Rotate by the actual half angle.
     fitted = soma and 'gnm_hip_m' in job
     if fitted or lowered != baked:
-        correction = np.zeros((30, 4))
-        correction[:, 3] = 1
-        for arm, sign in [(11, 1), (17, -1)]:
-            angle = sign * (1 if lowered else -1) * np.pi / 4
-            if fitted:
-                x, y, _ = bones[arm+1]['offset']
-                angle = sign * .5 * (np.arctan2(-y, abs(x)) - (np.pi/2 if baked else 0.))
-            correction[arm:arm+5] = (0, 0, np.sin(angle), np.cos(angle))
-        parent = correction[np.maximum(SOMA['parent'], 0)]
+        parent, correction = arm_correction(bones, lowered, fitted, baked)
         q = product(product(parent * [-1, -1, -1, 1], q), correction)
     hip = 0 if soma or legacy else names.index('Pelvis')
     p[:, 1] += bones[hip]['offset'][1] - (0.95 if baked else 1.04)
-    if fitted:
+    if fitted and not job.get('same_bind'):
         support_feet(bones, p, q)
     if soma or legacy:
         if legacy:
@@ -143,12 +168,22 @@ def read_keys(path, name):
     return keys[:, :3] / 1000., keys[:, 3:].reshape(-1, 30, 4) / 32767.
 
 
-def read_take(path):
+def read_take(path, job=None):
     with zipfile.ZipFile(path) as f:
-        if sum(i.file_size for i in f.infolist()) > 64 << 20:
+        if sum(i.file_size for i in f.infolist()) > 256 << 20:
             raise ValueError('Motion archive too large')
     with np.load(path, allow_pickle=False) as data:
-        return data['root_positions'].astype(float), data['local_rotations_xyzw'].astype(float)
+        if job is not None:
+            if 'fps' in data:
+                job.setdefault('fps', float(data['fps'].item()))
+            if 'looping' in data:
+                job.setdefault('loop', bool(data['looping'].item()))
+            if 'nane_bind_offsets' in data:
+                # Do not apply automatic sole correction twice to a manually
+                # posed character, e.g. a foot deliberately below grid level.
+                offsets = [b['offset'] for b in job['bones'][:30]]
+                job['same_bind'] = np.array_equal(data['nane_bind_offsets'], offsets)
+        return soma_npz.decode(data, job)
 
 
 def blender(job):
@@ -172,6 +207,8 @@ def blender(job):
 
 def run(job):
     action = job['action']
+    if action == 'export_soma':
+        return export_soma(job)
     if action == 'body':
         from gnm_body import create
         return create(job, SOMA)
@@ -216,23 +253,30 @@ def run(job):
         if job['backend'] == 'cpp':
             p, q = runtime.run_cpp(job)
             np.savez_compressed('source.npz', root_positions=p, local_rotations_xyzw=q)
+            p, q = soma_npz.decode(dict(root_positions=p, local_rotations_xyzw=q), job)
         else:
             runtime.native(job, False)
-            p, q = read_take('source.npz')
+            p, q = read_take('source.npz', job)
     elif action in ('blend', 'export', 'return'):
         blender(job)
         return {}
     elif action == 'keys':
         p, q = read_keys(Path(job['source']), job['key'])
     elif action == 'npz':
-        p, q = read_take(job['source'])
+        p, q = read_take(job['source'], job)
     else:
         raise ValueError('Unknown motion job')
     if action == 'generate':
         runtime.progress('Preparing character preview')
     names, p, q = retarget(job, p, q, action == 'keys')
     write_clip(job['name'], names, job.get('fps', 30), p, q, job.get('loop', True))
-    return {}
+    result = {}
+    if '_detail' in job:
+        job.pop('_detail').tofile('soma77.f32')
+        result['soma77'] = True
+    if 'soma_contacts' in job:
+        result['soma_contacts'] = job['soma_contacts']
+    return result
 
 
 if __name__ == '__main__':

@@ -755,7 +755,13 @@ void CharacterStudioApplication::draw_wardrobe_left(
     CharacterToolFrameActions& actions) {
     CharacterPackage& pkg = shell.package();
 
-    ImGui::SeparatorText("Modular Wardrobe");
+    shell.draw_tailoring_patterns();
+    if (!pkg.tailored.empty()) {
+        ImGui::TextWrapped("Tailored pieces override the corresponding library item. Use Tailor to edit or remove.");
+        for (const auto& g:pkg.tailored)
+            ImGui::BulletText("%s   %zu panels",tailoring::slots.at(g.pattern.slot),g.pattern.panels.size());
+    }
+    ImGui::SeparatorText("Wardrobe library");
 
     static constexpr std::array<TopGarmentStyle, 6U> tops{
         TopGarmentStyle::none, TopGarmentStyle::tunic, TopGarmentStyle::jacket,
@@ -920,9 +926,10 @@ void CharacterStudioApplication::draw_wardrobe_right(
     }
     ImGui::Checkbox("Auto-Pick Hit Surface", &paint_auto_target_);
     if (!paint_auto_target_) {
-        static constexpr std::array<CharacterPaintTarget, 4U> targets{
+        static constexpr std::array<CharacterPaintTarget, 7U> targets{
             CharacterPaintTarget::skin, CharacterPaintTarget::outfit_primary,
-            CharacterPaintTarget::outfit_secondary, CharacterPaintTarget::hair};
+            CharacterPaintTarget::outfit_secondary, CharacterPaintTarget::hair, CharacterPaintTarget::cloth_upper,
+            CharacterPaintTarget::cloth_lower, CharacterPaintTarget::cloth_outer};
         if (ImGui::BeginCombo("Target Slot", to_token(paint_pinned_target_).data())) {
             for (const auto t : targets) {
                 if (ImGui::Selectable(to_token(t).data(), t == paint_pinned_target_)) {
@@ -2025,6 +2032,7 @@ void CharacterStudioApplication::print_cli_help() const {
         << "  --character <path|slug>   Editor package, skinned .naneasset.json (GUI), or character slug\n"
         << "  --input <path>            Alias for --character\n"
         << "  --tab <gen|outfit|act|cook> Initial workspace tab (also --workspace)\n"
+        << "  --tailor                    Open the cloth pattern editor and fitting room\n"
         << "  --smoke-frames <N>        Run N GUI frames and exit cleanly\n"
         << "  --screenshot <png>        Capture viewport PNG and exit\n"
         << "  --camera-distance <m>     Preview orbit distance (0.35..128 m)\n"

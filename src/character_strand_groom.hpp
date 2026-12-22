@@ -5,6 +5,7 @@
 #include <glm/vec3.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -13,10 +14,30 @@ namespace nane {
 
 inline constexpr std::uint32_t hair_clump_lut_columns = 512U;
 
+// An isolated moustache or sideburn edit must leave the template's other
+// whiskers alone. Share the same regional decision with the skin bake.
+struct TemplateBeard {
+    bool lip=true, chin=true, cheeks=true, sideburns=true;
+    TemplateBeard()=default;
+    explicit TemplateBeard(const hair::Design& d)
+        : lip(!d.controls(hair::Zone::moustache)),
+          chin(!d.controls(hair::Zone::chin) && !d.controls(hair::Zone::beard)),
+          cheeks(!d.controls(hair::Zone::beard)), sideburns(!d.controls(hair::Zone::sideburns)) {}
+    [[nodiscard]] bool covers(glm::vec3 p,glm::vec3 mouth,float scale) const noexcept {
+        const float dx=std::abs(p.x-mouth.x);
+        if (dx<=.032F*scale && p.y>=mouth.y+.0124F*scale) return lip;
+        if (dx<=.019F*scale && p.y<mouth.y) return chin;
+        if (dx>=.051F*scale && p.y>=mouth.y+.008F*scale) return sideburns;
+        return cheeks;
+    }
+};
+
 struct CharacterGroomInputs {
     CharacterGender gender = CharacterGender::female;
     HairStyle hair_style = HairStyle::short_crop;
     bool has_beard = false;
+    bool brows = true, upper_lashes = true, lower_lashes = true;
+    TemplateBeard beard_zones;
     std::uint64_t seed = 1337ULL;
     CharacterGroomSettings settings{};
     float head_scale = 1.0F;

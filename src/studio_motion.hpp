@@ -1,5 +1,6 @@
 #pragma once
 #include "skeletal_animation.hpp"
+#include "soma_animation.hpp"
 #include "character_trash.hpp"
 #include <nlohmann/json.hpp>
 #include <array>
@@ -11,10 +12,11 @@
 
 namespace nane {
 class CharacterStudioShell;
+struct StudioSoma;
 class ICharacterStudioTool;
 struct CharacterToolFrameActions;
 struct CharacterFaceParams;
-enum class StudioPanel { character, face, animations };
+enum class StudioPanel { character, face, animations, wardrobe };
 void draw_head_sliders(CharacterFaceParams&, CharacterToolFrameActions&);
 
 struct StudioMotion {
@@ -46,9 +48,10 @@ struct StudioMotion {
         float chest{}, waist{}, hips{}, arms{}, thighs{}, calves{}, hands{}, feet{}, head{};
         std::array<float,100> body_pca{}, face_pca{};
         std::array<float,3> skin{.76f,.55f,.44f}, hair{.17f,.10f,.07f}, eyes{.24f,.38f,.42f};
+        std::array<float,3> base_top{65.f/255,80.f/255,96.f/255}, base_bottom{base_top};
         NLOHMANN_DEFINE_TYPE_INTRUSIVE(Body, seed, face_seed, height, variation, face_variation,
             torso, neck, shoulders, upper_arm, forearm, pelvis, thigh, shin, chest, waist, hips,
-            arms, thighs, calves, hands, feet, head, body_pca, face_pca, skin, hair, eyes)
+            arms, thighs, calves, hands, feet, head, body_pca, face_pca, skin, hair, eyes, base_top, base_bottom)
     };
     bool has_body{}, body_ready{}, has_portrait{};
     int body_page{1}, face_page{1};
@@ -82,6 +85,11 @@ struct StudioMotion {
     void select(CharacterStudioShell&, const Take&);
     void layer_face(CharacterStudioShell&, const std::string& label);
     void save_copy(CharacterStudioShell&);
+    AnimationClip body_preview(const CookedSkeletonAsset&,bool stationary);
+    AnimationClip match_source(const CharacterStudioShell&,const std::string&,soma::Extension&) const;
+    Path layers_path() const;
+    std::string save_layers(CharacterStudioShell&,const StudioSoma&);
+    int new_frames{61},new_rate{30};
     bool has_clip(const CharacterStudioShell&, const std::string& name) const;
     void set_removed(CharacterStudioShell&, std::string name, bool remove);
     void sync_selection(CharacterStudioShell&);
@@ -106,6 +114,7 @@ struct StudioMotion {
     std::set<std::string, std::less<>> removed;
     std::vector<Path> exchanges, reference_scenes;
     Path preferred, directory, last_export, blend;
+    Path last_soma;
     std::string project, notice, device, model_key, model_error, last_error;
     std::vector<std::string> rigs;
     Json config = Json::object(), info = Json::object();
@@ -130,5 +139,7 @@ struct StudioMotion {
     float speed{1.f}, first{}, last{};
     std::string current;
     AnimationClip original;
+    soma::Extension soma_data;
+    soma::Extension trimmed_soma(const AnimationClip&) const;
 };
 } // namespace nane

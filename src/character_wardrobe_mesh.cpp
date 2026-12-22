@@ -280,7 +280,9 @@ CharacterWardrobeMeshOutputs build_character_wardrobe_meshes(const CharacterWard
         throw std::runtime_error("Clothing requires a matching Character Studio base mesh");
     const auto& w = in.package.wardrobe;
     std::vector<Model> top, bottom;
-    switch (w.top_style) {
+    const auto* outer=tailoring::find(in.package.tailored,2);
+    const bool jacket=outer && std::ranges::any_of(outer->pattern.panels,[](const auto& p){return p.arm!=0;});
+    if (!tailoring::find(in.package.tailored, 0) && !jacket) switch (w.top_style) {
     case TopGarmentStyle::none:
         if (w.studio_underwear && in.package.body.gender == CharacterGender::female)
             top.push_back(Model::bra);
@@ -301,7 +303,7 @@ CharacterWardrobeMeshOutputs build_character_wardrobe_meshes(const CharacterWard
         top.push_back(Model::hoodie);
         break;
     }
-    switch (w.bottom_style) {
+    if (!tailoring::find(in.package.tailored, 1)) switch (w.bottom_style) {
     case BottomGarmentStyle::none:
         if (w.studio_underwear)
             bottom.push_back(in.package.body.gender == CharacterGender::female ? Model::briefs
@@ -339,13 +341,13 @@ CharacterWardrobeMeshOutputs build_character_wardrobe_meshes(const CharacterWard
         bottom.push_back(Model::sneakers);
         break;
     }
-    if (w.hair_style == HairStyle::hood)
+    if (w.hair_style == HairStyle::hood && !jacket)
         top.push_back(Model::hood);
     if (w.has_pauldrons)
         bottom.push_back(Model::pauldrons);
     if (w.has_gloves)
         bottom.push_back(Model::gloves);
-    if (w.has_cape)
+    if (w.has_cape && !tailoring::find(in.package.tailored, 2))
         bottom.push_back(Model::cape);
     if (w.has_belt) {
         bottom.push_back(Model::belt);
@@ -355,6 +357,8 @@ CharacterWardrobeMeshOutputs build_character_wardrobe_meshes(const CharacterWard
     out.covered_body.resize(template_vertices);
     fit_slot(in, top, out.primary, out.covered_body, true);
     fit_slot(in, bottom, out.secondary, out.covered_body, false);
+    if (w.occlude_covered_body)
+        tailoring::occlude(in.package.tailored,in.package.body.height_meters,in.positions,out.covered_body);
     return out;
 }
 } // namespace nane

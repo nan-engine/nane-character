@@ -1,7 +1,12 @@
 @echo off
 setlocal EnableExtensions
 for %%I in ("%~dp0..") do set "APP_ROOT=%%~fI"
-if not defined NaneTools_DIR if exist "%LOCALAPPDATA%\nane\SDK\0.1.18\windows-release\cmake\NaneToolsConfig.cmake" set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\0.1.18\windows-release\cmake"
+rem Keep the matching SDK selected by CMake, including local engine exports.
+if not defined NaneTools_DIR if exist "%APP_ROOT%\build\windows-release\CMakeCache.txt" (
+    for /f "usebackq tokens=1,* delims==" %%K in ("%APP_ROOT%\build\windows-release\CMakeCache.txt") do (
+        for %%T in (PATH UNINITIALIZED STRING) do if "%%K"=="NaneTools_DIR:%%T" if exist "%%L\..\runtime\shaders\tressfx.vert.spv" set "NaneTools_DIR=%%L"
+    )
+)
 if not defined NaneTools_DIR set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\windows-release\cmake"
 if not exist "%NaneTools_DIR%\NaneToolsConfig.cmake" (
     echo Set NaneTools_DIR to the cmake directory of the Release NaneTools SDK.

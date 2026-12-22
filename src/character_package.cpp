@@ -3,6 +3,7 @@
 #include "character_paint_projection.hpp"
 
 #include "character_strand_groom.hpp"
+#include "hair_bake.hpp"
 #include "character_hair_motion.hpp"
 #include "character_game_mesh.hpp"
 #include "character_gnm_head.hpp"
@@ -1904,6 +1905,9 @@ std::string_view to_token(const CharacterPaintTarget target) noexcept {
     case CharacterPaintTarget::outfit_primary: return "outfit_primary";
     case CharacterPaintTarget::outfit_secondary: return "outfit_secondary";
     case CharacterPaintTarget::hair: return "hair";
+    case CharacterPaintTarget::cloth_upper: return "cloth_upper";
+    case CharacterPaintTarget::cloth_lower: return "cloth_lower";
+    case CharacterPaintTarget::cloth_outer: return "cloth_outer";
     }
     return "skin";
 }
@@ -1913,6 +1917,9 @@ std::optional<CharacterPaintTarget> parse_character_paint_target(const std::stri
     if (token == "outfit_primary") return CharacterPaintTarget::outfit_primary;
     if (token == "outfit_secondary") return CharacterPaintTarget::outfit_secondary;
     if (token == "hair") return CharacterPaintTarget::hair;
+    if (token == "cloth_upper") return CharacterPaintTarget::cloth_upper;
+    if (token == "cloth_lower") return CharacterPaintTarget::cloth_lower;
+    if (token == "cloth_outer") return CharacterPaintTarget::cloth_outer;
     return std::nullopt;
 }
 
@@ -2503,13 +2510,25 @@ bool load_character_package_file(
         const Json& w = doc["wardrobe"];
         pkg.extra_wardrobe_json = extract_unknown_keys_json(
             w,
-            {"top_style", "bottom_style", "footwear_style", "hair_style",
+            {"tailored", "hair_design", "top_style", "bottom_style", "footwear_style", "hair_style",
              "primary_material", "secondary_material", "has_belt",
              "has_pauldrons", "has_gloves", "has_cape", "has_beard",
              "occlude_covered_body", "studio_underwear", "primary_color",
              "secondary_color", "accent_color", "footwear_color",
              "hair_color", "hair_density", "hair_length", "hair_width", "hair_clumping",
              "hair_physics", "hair_flyaways", "hair_part", "hair_tip_color", "hair_tip_dye", "hair_tip_start", "top_thickness", "bottom_thickness", "wear_and_tear"});
+        if (w.contains("hair_design")) {
+            try { pkg.wardrobe.hair_design=hair::read_design(w.at("hair_design")); }
+            catch (const std::exception& e) { error=e.what(); return false; }
+        }
+        if (w.contains("tailored")) {
+            try {
+                pkg.tailored = tailoring::read_outfit(w.at("tailored"), character_total_bone_count);
+            } catch (const std::exception& e) {
+                error = std::string("Invalid tailored clothing: ") + e.what();
+                return false;
+            }
+        }
         if (const auto ts = parse_top_garment_style(w.value("top_style", "none"))) {
             pkg.wardrobe.top_style = *ts;
         }
@@ -2760,6 +2779,10 @@ static bool write_character_package(
         {"bottom_thickness", p.wardrobe.bottom_thickness},
         {"wear_and_tear", p.wardrobe.wear_and_tear},
     };
+    if (!p.tailored.empty() && !preview_only)
+        wardrobe_json["tailored"] = tailoring::outfit_json(p.tailored);
+    if (p.wardrobe.hair_design && !preview_only)
+        wardrobe_json["hair_design"]=hair::describe(*p.wardrobe.hair_design);
     merge_extra_object(wardrobe_json, p.extra_wardrobe_json);
 
     Json paint_json = Json::array();
@@ -2885,6 +2908,12 @@ static bool write_character_package(
 bool save_character_package_file(const std::filesystem::path& path,
                                  const CharacterPackage& package, std::string& error) {
     return write_character_package(path, package, path, error);
+}
+
+void tailoring::save_pattern(const std::filesystem::path& file,const Pattern& p,const Body& body) {
+    validate(p);
+    std::string error;
+    if (!write_text_file_atomic(file,portable_pattern(p,body).dump(2)+"\n",error)) throw std::runtime_error(error);
 }
 
 bool load_or_create_character_package(
@@ -3434,6 +3463,15 @@ void recompute_vertex_normals_range(
     in.detail_tier = pkg.body.detail_tier;
     in.hair_style = pkg.wardrobe.hair_style;
     in.has_beard = pkg.wardrobe.has_beard;
+    if (const auto& d=pkg.wardrobe.hair_design) {
+        if (d->controls(hair::Zone::scalp)) in.hair_style=HairStyle::bald;
+        in.brows=!d->controls(hair::Zone::brows);
+        in.upper_lashes=!d->controls(hair::Zone::upper);
+        in.lower_lashes=!d->controls(hair::Zone::lower);
+        in.beard_zones=TemplateBeard(*d);
+        if (!in.beard_zones.lip && !in.beard_zones.chin && !in.beard_zones.cheeks &&
+            !in.beard_zones.sideburns) in.has_beard=false;
+    }
     in.seed = pkg.identity.seed;
     in.settings = pkg.wardrobe.groom;
     if (pkg.body.detail_tier == CharacterDetailTier::low) {
@@ -3465,9 +3503,7 @@ void recompute_vertex_normals_range(
 
     const float eye_y = 0.5F * (in.eye_l.y + in.eye_r.y);
     const float hs = in.head_scale;
-    const bool collect_scalp =
-        pkg.wardrobe.hair_style != HairStyle::bald &&
-        pkg.wardrobe.hair_style != HairStyle::hood;
+    const bool collect_scalp = in.hair_style != HairStyle::bald && in.hair_style != HairStyle::hood;
 
     in.scalp_triangles.reserve(1600U);
     in.head_triangles.reserve(2400U);
@@ -4206,6 +4242,12 @@ static CharacterMeshBuildResult build_character_body(const CharacterPackage& inp
                 "outfit_primary", CharacterPaintTarget::outfit_primary, wardrobe_out.primary);
             append_wardrobe_slot(
                 "outfit_secondary", CharacterPaintTarget::outfit_secondary, wardrobe_out.secondary);
+            for (const auto& garment : pkg.tailored) {
+                const auto slot = garment.pattern.slot;
+                append_wardrobe_slot(tailoring::names.at(slot),
+                    static_cast<CharacterPaintTarget>(4U + slot),
+                    tailoring::mesh(garment, pkg.body.height_meters));
+            }
         }
 
         // ---- Submesh 4: Vendor-Agnostic 3D Micro-Strand Hair, Eyebrows, Eyelashes & Beard ----
@@ -4318,14 +4360,22 @@ static CharacterMeshBuildResult build_character_body(const CharacterPackage& inp
 
 CharacterMeshBuildResult build_character_mesh(const CharacterPackage& input_pkg) {
     auto mesh = build_character_body(input_pkg);
-    if (input_pkg.gnm_head.empty()) return mesh;
+    if (input_pkg.gnm_head.empty() && !input_pkg.wardrobe.hair_design) return mesh;
     auto pkg = input_pkg;
     sanitize_character_package(pkg);
     CharacterHeadBinding head;
     CharacterCookReport report;
     std::string error;
-    if (!bind_gnm_head(pkg, mesh, {}, head, report, error)) return {};
-    apply_sculpt_strokes_to_mesh(pkg.sculpt_strokes, mesh.vertices, head.vertex_prefix);
+    if (!pkg.gnm_head.empty()) {
+        if (!bind_gnm_head(pkg, mesh, {}, head, report, error)) return {};
+        apply_sculpt_strokes_to_mesh(pkg.sculpt_strokes, mesh.vertices, head.vertex_prefix);
+    }
+    if (const auto& d=pkg.wardrobe.hair_design) {
+        try {
+            const auto groom=hair::bake(*d,hair::simulate(*d,mesh),mesh,512);
+            hair::insert(mesh,groom,head.morphs);
+        } catch (const std::exception&) { return {}; }
+    }
     return mesh;
 }
 
@@ -4533,6 +4583,7 @@ std::vector<BakedPbrTextureSet> bake_character_textures(
     const float h = pkg.body.height_meters / 1.78F;
     const float hs = pkg.body.face.head_scale * h;
     const glm::vec3 head_c = has_eval ? eval.bones[6].model_pos : glm::vec3(0.0F, 1.62F * h, 0.04F * h);
+    const auto beard_zones=pkg.wardrobe.hair_design ? TemplateBeard(*pkg.wardrobe.hair_design) : TemplateBeard{};
     const float eye_y = has_eval
         ? (0.5F * (eval.bones[43].model_pos.y + eval.bones[44].model_pos.y))
         : (head_c.y + 0.04F * hs);
@@ -4556,11 +4607,20 @@ std::vector<BakedPbrTextureSet> bake_character_textures(
     outputs.reserve(mesh.submeshes.size());
 
     for (const CharacterSubmeshBuild& sub : mesh.submeshes) {
-        const bool outfit = sub.name == "outfit_primary" || sub.name == "outfit_secondary";
+        const bool outfit = sub.name == "outfit_primary" || sub.name == "outfit_secondary" ||
+            sub.name.starts_with("cloth_");
         const std::uint32_t slot_limit = sub.name == "inner_mouth" ? 512U :
             low ? (outfit ? 512U : 256U) : portrait && outfit ? 2048U : 1024U;
         const std::uint32_t res = sub.name == "skin" ? skin_res : std::min(skin_res, slot_limit);
         const std::size_t byte_count = static_cast<std::size_t>(res) * res * 4U;
+        if (sub.name.starts_with("cloth_")) {
+            const auto it = std::ranges::find(tailoring::names, sub.name);
+            const auto* garment = tailoring::find(pkg.tailored, unsigned(it - tailoring::names.begin()));
+            if (!garment) throw std::runtime_error("Missing garment for " + sub.name);
+            outputs.push_back(tailoring::textures(*garment, res));
+            paint_tailored_cloth(pkg, sub, outputs.back());
+            continue;
+        }
         if (sub.name == "outfit_primary" || sub.name == "outfit_secondary") {
             outputs.push_back(bake_character_wardrobe_textures(pkg, mesh, sub, res));
             continue;
@@ -4929,7 +4989,8 @@ std::vector<BakedPbrTextureSet> bake_character_textures(
                             }
 
                             // Under-3D-groom soft follicular brow shadow & moist lash tearline
-                            if (!portrait && mask.g > 0.01F) {
+                            if (!portrait && mask.g > 0.01F &&
+                                !(pkg.wardrobe.hair_design && pkg.wardrobe.hair_design->controls(hair::Zone::brows))) {
                                 const glm::vec3 brow_col = glm::mix(
                                     base_skin_lin * 0.46F,
                                     hair_lin * 1.35F + glm::vec3(0.025F, 0.018F, 0.013F),
@@ -4938,7 +4999,8 @@ std::vector<BakedPbrTextureSet> bake_character_textures(
                                 col = glm::mix(col, brow_col, bw);
                                 roughness = glm::mix(roughness, 0.64F, bw);
                             }
-                            if (!use_portrait && mask.b > 0.01F) {
+                            if (!use_portrait && mask.b > 0.01F &&
+                                !(pkg.wardrobe.hair_design && pkg.wardrobe.hair_design->controls(hair::Zone::upper))) {
                                 col *= (1.0F - mask.b * 0.38F);
                                 roughness = glm::mix(roughness, 0.28F, mask.b * 0.65F);
                             }
@@ -4977,7 +5039,8 @@ std::vector<BakedPbrTextureSet> bake_character_textures(
                             }
 
                             // Subtle follicular shadow bed under 3D beard strands + fine pore stipple
-                            if (is_head && pkg.wardrobe.has_beard && cell.valid != 0U) {
+                            if (is_head && pkg.wardrobe.has_beard && cell.valid != 0U &&
+                                beard_zones.covers(cell.pos,mouth_c,hs)) {
                                 const float bw_3d = eval_anatomical_beard_weight(
                                     cell.pos, head_c, mouth_c, chin_y, eye_y, hs);
                                 if (bw_3d > 0.05F) {
@@ -5969,6 +6032,7 @@ std::vector<AnimationClip> generate_character_animation_clips(
     const float br = std::clamp(pkg.acting.idle_breath_amplitude, 0.25F, 2.0F);
     const float en = std::clamp(pkg.acting.stride_energy, 0.50F, 1.50F);
     const float sw = std::clamp(pkg.acting.arm_swing, 0.35F, 1.65F);
+    const float spread = tailoring::arm_clearance(pkg.tailored, skeleton, pkg.body.height_meters);
     constexpr float two_pi = glm::two_pi<float>();
 
     std::vector<AnimationClip> clips;
@@ -6010,6 +6074,8 @@ std::vector<AnimationClip> generate_character_animation_clips(
                 s.foot_r = {metrics.stance_half_x * 1.04F, 0.0F, -0.020F * metrics.leg_len, -5.0F, 0.0F, 0.06F};
                 s.arm_l = {7.8F + 0.4F * s.breath, 16.0F + 2.0F * sway, 16.0F + 1.2F * breath_phase, 10.0F, 2.0F, 0.0F, 0.19F, 0.25F, {0.30F, -0.10F, -0.95F}};
                 s.arm_r = {7.8F + 0.4F * s.breath, 16.0F - 2.0F * sway, 17.0F + 1.2F * breath_phase, 10.0F, 2.0F, 0.0F, 0.20F, 0.25F, {0.30F, -0.10F, -0.95F}};
+                s.arm_l.elevation_deg = std::max(s.arm_l.elevation_deg, spread);
+                s.arm_r.elevation_deg = std::max(s.arm_r.elevation_deg, spread);
                 s.blink = blink_env;
                 return s;
             });
@@ -6048,7 +6114,7 @@ std::vector<AnimationClip> generate_character_animation_clips(
             const float elbow = std::cos(w - .47F);
             const float hand = std::cos(w - .72F);
             const float forward = glm::radians((run ? -4.F : -3.F) + (run ? 34.F : 22.F) * shoulder * sw);
-            const float outward = glm::radians((run ? 11.F : 8.F) - 2.F * shoulder);
+            const float outward = glm::radians(std::max(spread, (run ? 11.F : 8.F) - 2.F * shoulder));
             ArmTargetSpec arm_pose{};
             arm_pose.elevation_deg = glm::degrees(std::acos(std::clamp(std::cos(forward) * std::cos(outward), -1.F, 1.F)));
             arm_pose.azimuth_deg = glm::degrees(std::atan2(std::sin(forward), std::sin(outward) * std::cos(forward)));
@@ -7061,6 +7127,34 @@ static bool cook_character_package(
     if (!pkg.gnm_head.empty()) {
         if (!bind_gnm_head(pkg, mesh, staging_dir, head, report, error, baked_textures)) return false;
         apply_sculpt_strokes_to_mesh(pkg.sculpt_strokes, mesh.vertices, head.vertex_prefix);
+    }
+    std::string groom_material,scalp_material;
+    Json groom_runtime=Json::object();
+    if (const auto& design=pkg.wardrobe.hair_design) {
+        try {
+            const auto limit=baked_textures.empty()?1024U:baked_textures.front().width;
+            const auto solution=hair::simulate(*design,mesh);
+            auto groom=hair::bake(*design,solution,mesh,limit);
+            report.groom=hair::stats(groom,*design,solution);
+            hair::runtime_hair(groom_runtime,*design,groom,head.morphs.empty()?
+                static_cast<std::uint32_t>(mesh.vertices.size()):head.vertex_prefix);
+            if (!pkg.gnm_head.empty()) hair::shade_portrait(*design,solution,mesh,groom,staging_dir);
+            else for (auto& maps:baked_textures)
+                if (maps.slot_name=="skin")
+                    hair::roots(*design,solution,mesh,groom,maps.base_color_rgba,maps.width,maps.height,
+                                false,maps.metallic_roughness_rgba);
+            hair::insert(mesh,groom,head.morphs);
+            if (groom.root_first) {
+                groom_material=hair::write_material(staging_dir,groom.maps);
+                report.cooked_file_count+=7;
+            }
+            if (!groom.height.empty()) {
+                scalp_material=hair::write_scalp(staging_dir,groom);
+                report.cooked_file_count+=9;
+            }
+        } catch (const std::exception& e) {error=std::string("Hair bake failed: ")+e.what();return false;}
+    }
+    if (!head.morphs.empty()) {
         if (!write_bytes_file_atomic(staging_dir / "mesh" / "head.nanemorph", head.morphs, error)) return false;
         ++report.cooked_file_count;
     }
@@ -7070,6 +7164,14 @@ static bool cook_character_package(
     report.bone_count = static_cast<std::uint32_t>(mesh.skeleton.bones.size());
     report.submesh_count = static_cast<std::uint32_t>(mesh.submeshes.size());
 
+    // Fitted hair_detail can reuse an earlier slot. The binary and document
+    // must use the same dense material table even after appending a new head.
+    std::uint32_t material_count=0;
+    for (std::size_t si=0;si<mesh.submeshes.size();++si) {
+        auto& sub=mesh.submeshes[si];
+        if (si>=first_head_part) sub.material_index=material_count++;
+        else if (si==sub.material_index) ++material_count;
+    }
     // 2. Write .nanemesh and .naneskin
     const std::string mesh_rel = "mesh/" + slug + ".nanemesh";
     const std::string skin_rel = "mesh/" + slug + ".naneskin";
@@ -7085,9 +7187,10 @@ static bool cook_character_package(
     Json materials_array = Json::array();
     Json submesh_array = Json::array();
     for (std::size_t si = 0U; si < mesh.submeshes.size(); ++si) {
-        const CharacterSubmeshBuild& sub = mesh.submeshes[si];
+        const auto& sub = mesh.submeshes[si];
         if (si >= first_head_part) {
-            const auto& material = head.materials[si - first_head_part];
+            const auto& material = sub.name=="groom"?groom_material:
+                sub.name=="groom_roots"?scalp_material:head.materials.at(si - first_head_part);
             submesh_array.push_back({{"name", sub.name}, {"first_index", sub.first_index},
                 {"index_count", sub.index_count}, {"material_index", sub.material_index}, {"material", material}});
             materials_array.push_back(material);
@@ -7160,7 +7263,7 @@ static bool cook_character_package(
 
         const std::string mat_rel = "materials/" + slot + ".nanematerial.json";
         const bool is_outfit_slot =
-            (slot == "outfit_primary" || slot == "outfit_secondary");
+            (slot == "outfit_primary" || slot == "outfit_secondary" || slot.starts_with("cloth_"));
         const bool is_hair = sub.material.model == MaterialModel::strand_hair;
         const bool texture_driven_pbr =
             (slot == "skin" || slot == "eyes" || slot == "inner_mouth" || is_hair || is_outfit_slot);
@@ -7394,6 +7497,7 @@ static bool cook_character_package(
         model_json["skinned_lods"] = false;
         model_json["generate_lods"] = false;
     }
+    model_json.update(groom_runtime);
     if (!write_text_file_atomic(
             (staging_dir / asset_json_rel).make_preferred(), model_json.dump(2) + "\n", error)) {
         return false;
@@ -7401,13 +7505,21 @@ static bool cook_character_package(
     // Run the same preparation as the runtime against the published material
     // definitions. The private staging directory keeps mesh and weight remaps
     // together until every level and the descriptor are ready to publish.
-    // NMR1 is indexed by the original vertex ID. LOD preparation would reorder it.
-    if (head.morphs.empty()) {
+    // NMR1 and dynamic guides need stable vertex IDs. Their index-only
+    // levels reuse the original skin, without remapping a single vertex.
+    const bool fixed_order=!head.morphs.empty() || groom_runtime.contains("tressfx");
+    if (!fixed_order || pkg.wardrobe.hair_design) {
         auto loaded = load_cooked_model_asset(asset_root, model_directory / asset_json_rel);
         if (!loaded) { error = loaded.error().message; return false; }
         auto geometry = std::move(loaded).value();
-        prepare_model_lods(geometry, asset_root);
-        optimize_model_geometry(geometry);
+        if (!fixed_order) {
+            // Exclude regular guide grids from the generic simplifier.
+            for (auto& p:geometry.submeshes) if (hair::groom_section(p.name)) p.lod_cull_error=.001F;
+            prepare_model_lods(geometry, asset_root);
+        }
+        try { hair::author_lods(geometry,fixed_order); }
+        catch (const std::exception& e) {error=e.what(); return false;}
+        if (!fixed_order) optimize_model_geometry(geometry);
         std::vector<std::uint8_t> bytes;
         if (!serialize_prebaked_nanemesh(geometry, bytes, error) ||
             !write_bytes_file_atomic((staging_dir / mesh_rel).make_preferred(), bytes, error) ||
@@ -7415,6 +7527,7 @@ static bool cook_character_package(
             return false;
         }
         model_json["prebaked_lods"] = true;
+        model_json["skinned_lods"] = true;
         model_json["generate_lods"] = false;
         model_json["geometry"]["vertex_count"] = geometry.vertices.size();
         model_json["geometry"]["index_count"] = geometry.indices.size();

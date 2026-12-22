@@ -11,13 +11,15 @@ import cv2
 
 CONTROLS = ('torso neck shoulders upper_arm forearm pelvis thigh shin chest waist hips '
             'arms thighs calves hands feet head').split()
+BASE_COLOR = [65/255, 80/255, 96/255]
 
 
 def parameters(options):
     spec = {key: 0. for key in CONTROLS}
     spec.update(seed=42, face_seed=42, height=1.72, variation=.68, face_variation=.65,
                 body_pca=[0.]*100, face_pca=[0.]*100, skin=[.76, .55, .44],
-                hair=[.17, .10, .07], eyes=[.24, .38, .42])
+                hair=[.17, .10, .07], eyes=[.24, .38, .42],
+                base_top=BASE_COLOR.copy(), base_bottom=BASE_COLOR.copy())
     for key, value in options.items():
         if key not in spec:
             raise ValueError('Unknown GNM Body parameter: ' + key)
@@ -231,11 +233,13 @@ def expressions(xr, ids, groups, v, j, scale):
     return names + ['lookX', 'lookY', 'lookDepth'], delta, q/scale
 
 
-def body_material(template, tris, uv, previous):
+def body_material(template, tris, uv, previous, params):
     if previous:
         source = Path(previous)
         doc = document(source.parent,source.name,'.naneasset.json')
-        if doc.get('gnm_finish') == 1:
+        old = doc.get('gnm_body', {})
+        if doc.get('gnm_finish') == 1 and all(
+                np.allclose(old.get(k, BASE_COLOR), params[k]) for k in ('base_top', 'base_bottom')):
             surface = next(item['material'] for item in doc['submeshes'] if item['name']=='surface')
             dependencies(source.parent,fp.OUT,dict(materials=[surface]))
             return surface
@@ -252,7 +256,11 @@ def body_material(template, tris, uv, previous):
     accent *= fp.smooth(.75,.94,y) + fp.smooth(.4,.2,y)
     panel = .76 + .24*yoke - .25*inset - .20*fp.smooth(.145,.08,y)
     panel -= .15*fp.smooth(.54,.41,y)*fp.smooth(.015,.09,-z)
-    rgb = panel[:, :, None]*np.array([65,80,96],np.float32)
+    top = np.asarray(params['base_top'], np.float32)*255
+    bottom = np.asarray(params['base_bottom'], np.float32)*255
+    # Keep the waist in template space so it follows height and body edits.
+    upper = fp.smooth(.982, .990, y)[:, :, None]
+    rgb = panel[:, :, None]*(bottom + upper*(top-bottom))
     rgb += (trim+.55*accent)[:, :, None]*[42,78,77]
     rough = .76 - .14*yoke - .24*trim + .04*inset
     # Guard UV islands before resampling to keep seams out of mip levels.
@@ -311,7 +319,7 @@ def create(job, soma):
         hands = (body_groups['left_hand'] | body_groups['right_hand'])[tri].all(1) & keep
         torso, tuv = tri[keep & ~hands], g['triangle_uvs'][keep & ~hands]
         hand, huv = tri[hands], g['triangle_uvs'][hands]
-        surface = body_material(g['template_vertex_positions'],torso,tuv,job.get('material_source'))
+        surface = body_material(g['template_vertex_positions'],torso,tuv,job.get('material_source'),p)
     grain = np.random.default_rng(11).standard_normal((512,512),dtype=np.float32)
     color = np.asarray(p['skin'])*244 + grain[:,:,None]*1.75
     parts = [('skin', ids[skin], uv, slots['skin']),

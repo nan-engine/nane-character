@@ -7,10 +7,11 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, sys.argv.pop(1))
 import studio
+import soma_npz
 import numpy as np
 import kimodo_runtime as runtime
 
@@ -59,6 +60,55 @@ class MotionTests(unittest.TestCase):
         self.assertEqual(names, studio.LEGACY)
         np.testing.assert_allclose(np.linalg.norm(q, axis=-1), np.ones((2, 15)))
         self.assertAlmostEqual(pos[0, 1], .95)
+
+    def test_soma_interchange(self):
+        job = rig()
+        job.update(gnm_hip_m=.91, fps=60, loop=False)
+        job['bones'][0]['offset'][1] = .91
+        for b in (12, 18):
+            job['bones'][b]['offset'] = [.23 if b == 12 else -.23, -.18, 0]
+        pos = self.p.copy()
+        pos[:, 1] -= .32
+        np.column_stack((pos, self.q.reshape(2, -1))).astype('<f4').tofile('soma.f32')
+        studio.run(dict(job, action='export_soma'))
+        imported = dict(bones=job['bones'], gnm_hip_m=.91)
+        p, q = studio.read_take('motion.npz', imported)
+        self.assertEqual((imported['fps'], imported['loop']), (60, False))
+        _, p, q = studio.retarget(imported, p, q, False)
+        np.testing.assert_allclose(pos, p, atol=1.e-6)
+        np.testing.assert_allclose(np.abs((self.q*q).sum(-1)), 1, atol=1.e-6)
+
+    def test_soma77_and_contact_interchange(self):
+        q = studio.normalize(np.random.default_rng(99).normal(size=(2, 77, 4)))
+        q[1, :4] = np.eye(4)
+        matrices = soma_npz.xyzw_to_matrices(q)
+        marks = np.array([[1, 1, 0, 0], [0, 1, 1, 1]], dtype=bool)
+        np.savez('input.npz', root_positions=self.p, local_rot_mats=matrices, foot_contacts=marks)
+        job = rig()
+        result = studio.run(dict(job, action='npz', source='input.npz', name='SOMA-77'))
+        self.assertEqual(result, {'soma77': True, 'soma_contacts': '3e'})
+        expanded = marks[:, [0, 1, 1, 2, 3, 3]]
+        expanded[1, 4] = False
+        np.savez('six.npz', root_positions=self.p[None], local_rot_mats=matrices[None],
+                 foot_contacts=expanded[None])
+        self.assertEqual(studio.run(dict(job, action='npz', source='six.npz', name='six')), result)
+        np.savez('bad.npz',root_positions=self.p,local_rot_mats=matrices,foot_contacts=expanded[:, :5])
+        with self.assertRaises(ValueError):
+            studio.read_take('bad.npz', dict(job))
+        p, body = studio.read_take('input.npz')
+        np.testing.assert_allclose(np.abs((body*q[:, soma_npz.BODY]).sum(-1)), 1, atol=1.e-6)
+        np.column_stack((p, body.reshape(2, -1))).astype('<f4').tofile('soma.f32')
+        studio.run(dict(job, **result, action='export_soma', loop=False, fps=30))
+        with np.load('motion.npz') as data:
+            np.testing.assert_allclose(data['local_rot_mats'], matrices, atol=1.e-6)
+            np.testing.assert_array_equal(data['foot_contacts'], marks)
+        np.savez('legacy.npz',root_positions=self.p,local_rotations_xyzw=self.q,contacts=marks[None])
+        self.assertEqual(studio.run(dict(job, action='npz', source='legacy.npz', name='legacy')),
+                         {'soma_contacts': '3e'})
+        for invalid in (matrices[:, :22], matrices*0., -matrices):
+            np.savez('bad.npz', root_positions=self.p, local_rot_mats=invalid)
+            with self.assertRaises(ValueError):
+                studio.read_take('bad.npz')
 
     def test_decode_packed_source(self):
         key = '{{0,950,0},{' + ','.join(['0,0,0,32767'] * 30) + '}}'
@@ -112,6 +162,58 @@ class MotionTests(unittest.TestCase):
                                      weights_dir=str(folder)))
             self.assertEqual(Path(result['model_path']), folder / files[0][0])
             self.assertFalse(runtime.HOME.exists())
+
+    def test_cpp_soma_dimensions(self):
+        import ctypes as c
+        folder = Path.cwd()
+        for name in ('model.gguf', runtime.TEXT, 'tokenizer.gguf'):
+            (folder/name).write_bytes(b'GGUF')
+        frames = 30
+        root = np.tile(np.float32([[0, 1.04, 0]]), (frames, 1))
+        q = np.zeros((frames, 77, 4), dtype=np.float32)
+        q[..., 3] = 1
+        q[-1, 20] = [0, 0, -0.6, 0.8]
+        lib = MagicMock()
+        lib.kimodo_motion_frames.return_value = frames
+        lib.kimodo_motion_joints.return_value = 77
+        lib.kimodo_motion_root_positions.return_value = root.ctypes.data_as(c.POINTER(c.c_float))
+        lib.kimodo_motion_local_rotations_xyzw.return_value = q.ctypes.data_as(c.POINTER(c.c_float))
+        args = dict(rig(), action='generate', backend='cpp', model='rp', version='v1.1', frames=frames,
+                    model_path=str(folder/'model.gguf'), prompt='Test', steps=1, seed=1, name='test')
+        with patch.object(runtime, 'cpp_library', return_value=lib), patch.dict(os.environ, {}):
+            result = studio.run(dict(args))
+            self.assertTrue(result['soma77'])
+            extra = np.fromfile('soma77.f32', dtype='<f4').reshape(frames, 47, 4)
+            np.testing.assert_allclose(extra[-1, soma_npz.EXTRA.tolist().index(20)], q[-1, 20])
+            lib.kimodo_motion_joints.return_value = 22
+            with self.assertRaises(ValueError):
+                studio.run(dict(args))
+            self.assertEqual(lib.kimodo_motion_free.call_count, 2)
+            self.assertEqual(lib.kimodo_model_free.call_count, 2)
+
+    def test_native_soma_output(self):
+        import runpy
+        name = 'Kimodo-SOMA-RP-v1.1'
+        Path(name).mkdir()
+        Path(name, 'config.yaml').write_text('test')
+        Path('request.json').write_text(json.dumps(dict(prompt='Test', frames=30, seed=42, steps=1)))
+        modules = {key: MagicMock() for key in ('torch', 'kimodo', 'kimodo.tools', 'huggingface_hub')}
+        model = modules['kimodo'].load_model.return_value
+        for joints in (30, 77):
+            matrices = np.broadcast_to(np.eye(3), (1, 30, joints, 3, 3)).copy()
+            matrices[0, -1, 20] = np.diag([-1, -1, 1])
+            model.return_value = dict(root_positions=np.zeros((1, 30, 3)), local_rot_mats=matrices,
+                                      foot_contacts=np.ones((1, 30, 6 if joints == 77 else 4)))
+            with patch.dict(sys.modules, modules), patch.object(sys, 'path', list(sys.path)), \
+                 patch.object(sys, 'argv', ['native.py', name, name, 'generate']):
+                runpy.run_path(str(studio.HERE / 'native.py'))
+            args = rig()
+            _, body = studio.read_take('source.npz', args)
+            self.assertEqual(body.shape, (30, 30, 4))
+            self.assertEqual(args['soma_contacts'], 'f'*30)
+            self.assertEqual('_detail' in args, joints == 77)
+            with np.load('source.npz', allow_pickle=False) as raw:
+                np.testing.assert_array_equal(raw['local_rot_mats'], matrices[0])
 
     def test_bundled_runtime(self):
         # A user's own DLL cannot mask missing distribution files.

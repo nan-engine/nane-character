@@ -1,4 +1,5 @@
 #include "character_gnm_head.hpp"
+#include "skin_texels.hpp"
 
 #include "cooked_texture_asset.hpp"
 #include "png_encoder.hpp"
@@ -142,6 +143,9 @@ struct NeckJoin {
                               {tangent.x, tangent.y, tangent.z, ref.tangent[3]}});
         m.skin_vertices.push_back({{5,0,0,0}, {1.F,0.F,0.F,0.F}});
         m.vertex_paint_targets.push_back(static_cast<std::uint8_t>(CharacterPaintTarget::skin));
+        if (!m.vertex_garment_zones.empty()) m.vertex_garment_zones.push_back(0U);
+        if (!m.vertex_garment_ao.empty()) m.vertex_garment_ao.push_back(1.F);
+        if (!m.vertex_garment_curv.empty()) m.vertex_garment_curv.push_back(.5F);
         return index;
     }
 
@@ -239,35 +243,6 @@ bool head_part(std::string_view name, bool hair) {
            (hair && (name == "hair" || name == "basehair"));
 }
 
-template<class Mesh, class Part, class Fn>
-void skin_texels(const Mesh& source, const Part& part, glm::vec2 size, float low, float high, Fn&& fn) {
-    const auto texel = [&](const CookedModelVertex& v) {
-        return glm::vec2(v.texcoord[0], 1.F - v.texcoord[1]) * size - .5F;
-    };
-    const auto cross = [](glm::vec2 a, glm::vec2 b) { return a.x*b.y - a.y*b.x; };
-    const auto triangles = std::span(source.indices).subspan(part.first_index, part.index_count);
-    for (std::size_t i = 0; i < triangles.size(); i += 3) {
-        const auto& a = source.vertices[triangles[i]];
-        const auto& b = source.vertices[triangles[i+1]];
-        const auto& c = source.vertices[triangles[i+2]];
-        const auto pa = NeckJoin::position(a), pb = NeckJoin::position(b), pc = NeckJoin::position(c);
-        if (std::min({pa.y,pb.y,pc.y}) >= high || std::max({pa.y,pb.y,pc.y}) <= low) continue;
-        const auto ua = texel(a), ub = texel(b), uc = texel(c);
-        const auto lo = glm::clamp(glm::min(ua,glm::min(ub,uc)),glm::vec2(0.F),size-1.F);
-        const auto hi = glm::clamp(glm::max(ua,glm::max(ub,uc)),glm::vec2(0.F),size-1.F);
-        const float area = cross(ub-ua,uc-ua);
-        if (!std::isfinite(area) || std::abs(area) < 1.e-7F) continue;
-        for (int y = int(std::ceil(lo.y)); y <= int(hi.y); ++y) {
-            for (int x = int(std::ceil(lo.x)); x <= int(hi.x); ++x) {
-                const auto d = glm::vec2(x,y)-ua;
-                const float v = cross(d,uc-ua)/area, w = cross(ub-ua,d)/area;
-                if (!std::isfinite(v) || !std::isfinite(w) || v < -.00001F || w < -.00001F || v+w > 1.00001F) continue;
-                const auto p = pa + v*(pb-pa) + w*(pc-pa);
-                fn(p, x, y);
-            }
-        }
-    }
-}
 
 // Fade the body's coarser pore normals and its specular response over the last
 // two centimetres. Do this before clipping, so filtering across the cut samples
@@ -451,7 +426,8 @@ bool bind_gnm_head(const CharacterPackage& pkg, CharacterMeshBuildResult& mesh,
     scale_deltas(bytes, fit.scale);
 
 
-    const bool hair = pkg.wardrobe.hair_style == HairStyle::short_crop;
+    const bool hair = pkg.wardrobe.hair_style == HairStyle::short_crop &&
+        !(pkg.wardrobe.hair_design && pkg.wardrobe.hair_design->controls(nane::hair::Zone::scalp));
     const bool collar = pkg.gnm_knit_collar && (pkg.wardrobe.top_style == TopGarmentStyle::trench_coat ||
         pkg.wardrobe.top_style == TopGarmentStyle::jacket || pkg.wardrobe.top_style == TopGarmentStyle::hoodie);
     std::vector<std::uint32_t> map(source.vertices.size(), UINT32_MAX);
@@ -464,6 +440,8 @@ bool bind_gnm_head(const CharacterPackage& pkg, CharacterMeshBuildResult& mesh,
     for (const auto& part : source.submeshes) {
         const bool shirt = collar && part.name == "shirt";
         if (!head_part(part.name, hair) && !shirt) continue;
+        if (part.name=="brow" && pkg.wardrobe.hair_design &&
+            pkg.wardrobe.hair_design->controls(nane::hair::Zone::brows)) continue;
         has_skin |= part.name == "skin";
         if (part.material_index >= source.materials.size()) { error = "Invalid GNM material."; return false; }
         const auto& mat = source.materials[part.material_index];
@@ -495,6 +473,9 @@ bool bind_gnm_head(const CharacterPackage& pkg, CharacterMeshBuildResult& mesh,
     mesh.skin_vertices.insert(mesh.skin_vertices.begin(), n, CookedSkinVertex{});
     mesh.vertex_paint_targets.insert(mesh.vertex_paint_targets.begin(), n,
                                      static_cast<std::uint8_t>(CharacterPaintTarget::skin));
+    if (!mesh.vertex_garment_zones.empty()) mesh.vertex_garment_zones.insert(mesh.vertex_garment_zones.begin(),n,0U);
+    if (!mesh.vertex_garment_ao.empty()) mesh.vertex_garment_ao.insert(mesh.vertex_garment_ao.begin(),n,1.F);
+    if (!mesh.vertex_garment_curv.empty()) mesh.vertex_garment_curv.insert(mesh.vertex_garment_curv.begin(),n,.5F);
     for (std::size_t i = 0; i < map.size(); ++i) {
         const auto target = map[i];
         if (target == UINT32_MAX) continue;
