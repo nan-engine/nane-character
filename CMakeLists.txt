@@ -46,6 +46,7 @@ add_executable(nane_character_studio
     src/character_studio_main.cpp
     src/character_performance.cpp
     src/character_studio_shell.cpp
+    src/character_trash.cpp
     src/studio_motion.cpp
     src/studio_views.cpp
     resources/nane_character_studio.rc

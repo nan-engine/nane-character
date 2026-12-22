@@ -1,5 +1,6 @@
 #pragma once
 #include "skeletal_animation.hpp"
+#include "character_trash.hpp"
 #include <nlohmann/json.hpp>
 #include <array>
 #include <filesystem>
@@ -31,14 +32,34 @@ struct StudioMotion {
     void scan(CharacterStudioShell&);
     void attach(CharacterStudioShell&);
     void library(CharacterStudioShell&, ICharacterStudioTool&);
+    std::vector<CharacterTrashEntry> trash;
+    CharacterTrashEntry pending_delete;
+    CharacterTrashEntry active_entry(const CharacterStudioShell&) const;
+    void change_trash(CharacterStudioShell&, ICharacterStudioTool&, CharacterTrashEntry, bool restore);
     void animations(CharacterStudioShell&);
     void properties(CharacterStudioShell&);
     void face_panel(CharacterStudioShell&);
+    struct Body {
+        int seed{42}, face_seed{42};
+        float height{1.72f}, variation{.68f}, face_variation{.65f};
+        float torso{}, neck{}, shoulders{}, upper_arm{}, forearm{}, pelvis{}, thigh{}, shin{};
+        float chest{}, waist{}, hips{}, arms{}, thighs{}, calves{}, hands{}, feet{}, head{};
+        std::array<float,100> body_pca{}, face_pca{};
+        std::array<float,3> skin{.76f,.55f,.44f}, hair{.17f,.10f,.07f}, eyes{.24f,.38f,.42f};
+        NLOHMANN_DEFINE_TYPE_INTRUSIVE(Body, seed, face_seed, height, variation, face_variation,
+            torso, neck, shoulders, upper_arm, forearm, pelvis, thigh, shin, chest, waist, hips,
+            arms, thighs, calves, hands, feet, head, body_pca, face_pca, skin, hair, eyes)
+    };
+    bool has_body{}, body_ready{}, has_portrait{};
+    int body_page{1}, face_page{1};
+    Body body{}, body_edit{};
+    void body_panel(CharacterStudioShell&, bool properties);
+    bool build_body(CharacterStudioShell&, const Json& params, std::string slug={}, std::string name={});
     void check_face_models();
     void install_head(CharacterStudioShell&, const Path& source, bool editing);
     bool publish_head(CharacterStudioShell&, std::string& error);
     void bind_imported_head(CharacterStudioShell&, const Path& model);
-    void preview_import(CharacterStudioShell&, const Path& model);
+    void preview_import(CharacterStudioShell&, const Path& model, bool reshape=false);
     void restore_import(CharacterStudioShell&);
     bool save_import(CharacterStudioShell&, std::string& error);
     bool pending_import(const CharacterStudioShell&) const;
@@ -59,6 +80,7 @@ struct StudioMotion {
     void draw_generation(CharacterStudioShell&);
     void stop() noexcept;
     void select(CharacterStudioShell&, const Take&);
+    void layer_face(CharacterStudioShell&, const std::string& label);
     void save_copy(CharacterStudioShell&);
     bool has_clip(const CharacterStudioShell&, const std::string& name) const;
     void set_removed(CharacterStudioShell&, std::string name, bool remove);

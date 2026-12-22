@@ -405,7 +405,11 @@ struct ViewportRay final {
         if (const auto bin = executable_directory()) {
             const auto examples = *bin / "character_studio" / "examples" / "characters";
             if (std::filesystem::is_directory(examples)) {
-                std::filesystem::copy(examples, workspace / "characters", std::filesystem::copy_options::skip_existing);
+                for (const auto& example : discover_project_character_packages(examples.parent_path())) {
+                    if (!trashed_package(workspace,example.filename()))
+                        std::filesystem::copy_file(example,workspace/"characters"/example.filename(),
+                                                   std::filesystem::copy_options::skip_existing);
+                }
             }
         }
         return workspace;
@@ -1038,17 +1042,22 @@ void CharacterStudioShell::initialize_gui(
         throw std::runtime_error(err);
     }
 
-    if (args.open_project && !args.explicit_character) {
+    const bool browse = !args.explicit_character &&
+        (args.open_project || trashed_package(project_directory_,character_path_.filename()));
+    if (browse) {
         character_path_.clear();
         refresh_project_characters();
-        character_path_ = project_characters_.empty() ?
-            default_character_package_path(project_directory_,args.character_slug) : project_characters_.front().path;
+        if (!project_characters_.empty()) character_path_ = project_characters_.front().path;
     }
     if (ImportedCharacter::accepts(character_path_)) {
         if (!load_character_file(character_path_, tool, err)) throw std::runtime_error(err);
-    } else if (args.open_project && !args.explicit_character && project_characters_.empty()) {
-        package_ = make_default_character_package(args.character_slug,"New Character");
-        set_status("Create your first character or import a Blender scene.",EditorTone::info);
+    } else if (browse && project_characters_.empty()) {
+        package_ = make_default_character_package("new_character","New Character");
+        open_new_char_modal_ = motion_.trash.empty();
+        set_status(open_new_char_modal_ ? "Create your first character or import a Blender scene." :
+                   "Create a character or restore one from Trash.",EditorTone::info);
+    } else if (trashed_package(project_directory_,character_path_.filename()) && !std::filesystem::exists(character_path_)) {
+        throw std::runtime_error("This character is in Trash. Open the project to restore it.");
     } else if (!load_or_create_character_package(
             character_path_, args.character_slug, package_, err)) {
         package_ = make_default_character_package(args.character_slug, args.character_slug);
@@ -1195,7 +1204,7 @@ void CharacterStudioShell::initialize_gui(
     }
     four_views_ = args.find_option("layout") == "quad";
     if (args.has_flag("face")) motion_.page = StudioPanel::face;
-    else if (imported_ || args.has_flag("animations")) motion_.page = StudioPanel::animations;
+    else if ((imported_ && !motion_.has_body) || args.has_flag("animations")) motion_.page = StudioPanel::animations;
 
     rebuild_preview_assets();
     preview_rebuild_requested_ = false;
@@ -1835,6 +1844,7 @@ bool CharacterStudioShell::load_character_file(
             for (unsigned i = 0; i < 1000; ++i) {
                 const auto name = i == 0 ? slug : slug + "_portrait_" + std::to_string(i);
                 const auto candidate = default_character_package_path(project_directory_, name);
+                if (trashed_package(project_directory_,candidate.filename())) continue;
                 if (!std::filesystem::exists(candidate, ec)) {
                     if (ec) { error = ec.message(); return false; }
                     loaded = make_default_character_package(name, name);
@@ -1911,7 +1921,8 @@ bool CharacterStudioShell::load_character_file(
     if (std::ranges::find(project_characters_, path, &DiscoveredCharacterEntry::path) == project_characters_.end())
         refresh_project_characters();
     if (imported_) motion_.attach(*this);
-    motion_.page = opening_portrait ? StudioPanel::face : imported_ ? StudioPanel::animations : StudioPanel::character;
+    motion_.page = opening_portrait ? StudioPanel::face :
+        imported_ && !motion_.has_body ? StudioPanel::animations : StudioPanel::character;
     update_window_title();
     set_status("Loaded " + (imported_ ? imported_->model : path_utf8(character_path_.filename())), EditorTone::success);
     return true;
@@ -1980,10 +1991,14 @@ bool CharacterStudioShell::cook_to_project_with_options(
     const bool verify_after_cook,
     std::string& error) {
     if (imported_) { error = "This model is already cooked."; return false; }
-    if (character_path_.empty()) {
-        character_path_ = default_character_package_path(
-            project_directory_, package_.identity.slug);
+    const auto target = default_character_package_path(project_directory_,package_.identity.slug);
+    if ((character_path_.empty() && std::filesystem::exists(target)) ||
+        (trashed_package(project_directory_,target.filename()) && !std::filesystem::exists(target))) {
+        error = "Choose an unused slug or restore the character from Trash.";
+        set_status(error,EditorTone::warning);
+        return false;
     }
+    if (character_path_.empty()) character_path_ = target;
     if (motion_.building_head()) {
         error = "Wait for the GNM preview to finish or cancel it before saving.";
         set_status(error, EditorTone::warning);
@@ -2034,6 +2049,8 @@ void CharacterStudioShell::leave_import() {
     if (!imported_) return;
     motion_.graft_base.clear();
     motion_.imported_head_dirty = false;
+    motion_.has_body = false;
+    motion_.has_portrait = false;
     gnm_edit_dir_.reset();
     imported_.reset();
     preview_clips_.clear();
@@ -2377,7 +2394,7 @@ bool CharacterStudioShell::render_gui_frame(
                 if (target == StudioPanel::face) {
                     motion_.check_face_models();
                     focus_camera_face();
-                }
+                } else if (motion_.has_body) focus_camera_full_body();
             }
             if (active) ImGui::PopStyleColor();
         };
@@ -2408,6 +2425,7 @@ bool CharacterStudioShell::render_gui_frame(
         else if (motion_.page == StudioPanel::animations) {
             if (!motion_.generating()) motion_.animations(*this);
         }
+        else if (motion_.has_body) motion_.body_panel(*this,false);
         else if (imported_) draw_model_inspector();
         else tool.draw_left_panel(*this, actions);
     }
@@ -2417,7 +2435,8 @@ bool CharacterStudioShell::render_gui_frame(
     if (ImGui::Begin("Properties")) {
         if (motion_.page == StudioPanel::animations) motion_.properties(*this);
         else if (motion_.page == StudioPanel::face) {
-            motion_.identity_panel(*this);
+            if (motion_.has_body) motion_.body_panel(*this,true);
+            if (!motion_.has_body || motion_.has_portrait) motion_.identity_panel(*this);
             ImGui::BeginDisabled(motion_.building_head());
             if (!imported_ && studio::section("Head shape")) draw_head_sliders(package_.body.face, actions);
             if ((imported_ ? !imported_->controls.empty() : !package_.morph_controls.empty()) &&
@@ -2425,6 +2444,7 @@ bool CharacterStudioShell::render_gui_frame(
                 draw_morph_editor();
             ImGui::EndDisabled();
         }
+        else if (motion_.has_body) motion_.body_panel(*this,true);
         else if (imported_) draw_morph_editor();
         else {
             if (!package_.morph_controls.empty() && active_workspace_ == CharacterStudioWorkspace::acting_dialogue &&
@@ -2780,10 +2800,18 @@ void CharacterStudioShell::draw_modals(ICharacterStudioTool& tool) {
             }
         }
         ImGui::InputText("Slug", new_char_slug_buf_.data(), new_char_slug_buf_.size());
-        static constexpr std::array<const char*, 2U> gender_items{"female", "male"};
-        ImGui::Combo("Gender", &new_char_gender_, gender_items.data(), 2);
-        ImGui::Combo("Base model", &new_char_model_, character_base_labels.data(), static_cast<int>(character_base_labels.size()));
-        ImGui::Combo("Detail tier", &new_char_tier_, character_tier_labels.data(), static_cast<int>(character_tier_labels.size()));
+        ImGui::Combo("Generator",&new_generator_,"GNM Body v4\0Studio templates\0");
+        if (new_generator_ == 0) {
+            if (ImGui::InputInt("Body seed",&new_body_seed_,0,0)) new_body_seed_=std::max(0,new_body_seed_);
+            if (ImGui::InputInt("Face seed",&new_face_seed_,0,0)) new_face_seed_=std::max(0,new_face_seed_);
+            ImGui::TextDisabled("SOMA-30   /   Kimodo   /   OpenXR face");
+            if (!motion_.body_ready) ImGui::TextWrapped("First use downloads the GNM models (up to 166 MB).");
+        } else {
+            static constexpr std::array<const char*, 2U> gender_items{"female", "male"};
+            ImGui::Combo("Gender", &new_char_gender_, gender_items.data(), 2);
+            ImGui::Combo("Base model", &new_char_model_, character_base_labels.data(), static_cast<int>(character_base_labels.size()));
+            ImGui::Combo("Detail tier", &new_char_tier_, character_tier_labels.data(), static_cast<int>(character_tier_labels.size()));
+        }
         static constexpr std::array<CharacterRole, 5U> roles{
             CharacterRole::npc,
             CharacterRole::player,
@@ -2793,30 +2821,37 @@ void CharacterStudioShell::draw_modals(ICharacterStudioTool& tool) {
         };
         static constexpr std::array<const char*, 5U> role_items{
             "npc", "player", "companion", "vendor", "boss"};
-        ImGui::Combo("Role", &new_char_role_, role_items.data(), 5);
+        if (new_generator_ != 0) ImGui::Combo("Role", &new_char_role_, role_items.data(), 5);
         ImGui::Spacing();
         if (ui_kit_.action_button(
                 "CreateCharConfirm", EditorIcon::add, "Create",
                 EditorButtonStyle::primary)) {
             const std::string clean_slug = sanitize_character_slug(new_char_slug_buf_.data());
             const std::string final_slug = clean_slug.empty() ? "hero" : clean_slug;
-            const CharacterGender g = (new_char_gender_ == 0)
-                ? CharacterGender::female
-                : CharacterGender::male;
-            const CharacterRole r = roles[static_cast<std::size_t>(
-                std::clamp(new_char_role_, 0, static_cast<int>(roles.size()) - 1))];
-            CharacterPackage new_pkg = make_studio_character_template(
-                final_slug, new_char_name_buf_.data(), g, r);
-            new_pkg.body.base_model = static_cast<CharacterBaseModel>(new_char_model_);
-            new_pkg.body.detail_tier = static_cast<CharacterDetailTier>(new_char_tier_);
-            const std::filesystem::path target_path =
-                default_character_package_path(project_directory_, final_slug);
-            std::error_code ec;
-            if (std::filesystem::exists(target_path,ec) || ec || motion_.process) {
-                set_status("Choose an unused slug and finish any pending animation task.", EditorTone::warning);
+            if (new_generator_ == 0) {
+                if (motion_.build_body(*this,{{"seed",new_body_seed_},{"face_seed",new_face_seed_}},
+                                       final_slug,new_char_name_buf_.data())) ImGui::CloseCurrentPopup();
+                else set_status(motion_.last_error,EditorTone::warning);
             } else {
-                apply_new_character(std::move(new_pkg), target_path, tool);
-                ImGui::CloseCurrentPopup();
+                const CharacterGender g = (new_char_gender_ == 0)
+                    ? CharacterGender::female
+                    : CharacterGender::male;
+                const CharacterRole r = roles[static_cast<std::size_t>(
+                    std::clamp(new_char_role_, 0, static_cast<int>(roles.size()) - 1))];
+                CharacterPackage new_pkg = make_studio_character_template(
+                    final_slug, new_char_name_buf_.data(), g, r);
+                new_pkg.body.base_model = static_cast<CharacterBaseModel>(new_char_model_);
+                new_pkg.body.detail_tier = static_cast<CharacterDetailTier>(new_char_tier_);
+                const std::filesystem::path target_path =
+                    default_character_package_path(project_directory_, final_slug);
+                std::error_code ec;
+                if (std::filesystem::exists(target_path,ec) || ec || motion_.process ||
+                    trashed_package(project_directory_,target_path.filename())) {
+                    set_status("Finish pending tasks and choose a slug unused in the project and Trash.", EditorTone::warning);
+                } else {
+                    apply_new_character(std::move(new_pkg), target_path, tool);
+                    ImGui::CloseCurrentPopup();
+                }
             }
         }
         ImGui::SameLine();
@@ -3170,6 +3205,10 @@ void CharacterStudioShell::process_mcp_commands(
             send_ok(Json{{"tools", Json::array({
                 {{"name", "get_character_summary"}, {"description", "Inspect current character metadata & stats"}},
                 {{"name", "list_project_characters"}, {"description", "List editable and skinned project characters"}},
+                {{"name","delete_character"},{"description","Move the saved active character to Trash. Pass its exact active_character path to confirm. Shared game models are only hidden."},
+                 {"inputSchema",{{"type","object"},{"properties",{{"path",{{"type","string"}}}}},{"required",{"path"}}}}},
+                {{"name","restore_character"},{"description","Restore a character by its exact path from list_project_characters.trash."},
+                 {"inputSchema",{{"type","object"},{"properties",{{"path",{{"type","string"}}}}},{"required",{"path"}}}}},
                 {{"name", "animation_state"}, {"description", "Current character clips, Kimodo, viewport and pending task"}},
                 {{"name", "setup_face_models"}, {"description", "Install or verify the local Google face models"}},
                 {{"name", "edit_gnm_identity"}, {"description", "Edit the current GNM identity. Offsets use head 0-169, eyes 170-172 and teeth 173-252. Poll animation_state."},
@@ -3197,6 +3236,7 @@ void CharacterStudioShell::process_mcp_commands(
                 {{"name", "restore_animation"}, {"description", "Restore a named clip from removed_clips"}, {"inputSchema", clip_name_schema}},
                 {{"name", "set_viewport_layout"}, {"description", "Select one or four synchronized views"}},
                 {{"name", "generate_take"}, {"description", "Generate a new local Kimodo take"}},
+                {{"name", "layer_face"}, {"description", "Layer a saved face take by name on the selected GNM Body motion"}},
                 {{"name", "import_blend"}, {"description", "Import a Human Generator character into the project"}},
                 {{"name", "refresh_blend"}, {"description", "Reload the linked armature from Blender"}},
                 {{"name", "undo_blend"}, {"description", "Return to the previous character revision"}},
@@ -3205,7 +3245,8 @@ void CharacterStudioShell::process_mcp_commands(
                 {{"name", "import_cascadeur"}, {"description", "Load edited FBX as a new take"}},
                 {{"name", "save_take"}, {"description", "Save a new clip with optional trimming, speed, loop and in_place"}},
                 {{"name", "load_character"}, {"description", "Open .nanechar.json or .naneasset.json by path, or a package by slug"}},
-                {{"name", "new_character"}, {"description", "Create a new character template in memory"}},
+                {{"name", "new_character"}, {"description", "Create GNM Body by default, or specify a Studio base_model"}},
+                {{"name", "edit_gnm_body"}, {"description", "Preview updated GNM Body params, then save_character"}},
                 {{"name", "set_workspace_tab"}, {"description", "Switch active workspace (gen|outfit|act|cook)"}},
                 {{"name", "save_character"}, {"description", "Save the editable character and update its game model. Imported morph-only poses save to .nanepose.json."}},
                 {{"name", "set_morph"}, {"description", "Pin an imported morph, or release it with null"},
@@ -3278,7 +3319,7 @@ void CharacterStudioShell::process_mcp_commands(
             motion_.set_removed(*this,call_args["name"].get<std::string>(),call_name=="remove_animation");
             if (motion_.last_error.empty()) send_ok(motion_.summary(*this));
             else send_err(-32000,motion_.last_error);
-        } else if (call_name == "preview_animation" || call_name == "generate_take" ||
+        } else if (call_name == "preview_animation" || call_name == "generate_take" || call_name == "layer_face" ||
                    call_name == "export_cascadeur" || call_name == "import_blend" ||
                    call_name == "pull_cascadeur" || call_name == "import_cascadeur" || call_name == "save_take") {
             try {
@@ -3292,6 +3333,8 @@ void CharacterStudioShell::process_mcp_commands(
                     else if (std::ranges::find(preview_clips_,name,&AnimationClip::name)!=preview_clips_.end())
                         motion_.select(*this,{name,{{"action","embedded"}}});
                     else throw std::runtime_error("Clip not found");
+                } else if (call_name == "layer_face") {
+                    motion_.layer_face(*this,name);
                 } else if (call_name == "save_take") {
                     const float start = call_args.value("first",0.f);
                     const float end = call_args.value("last",motion_.original.duration_seconds);
@@ -3333,8 +3376,8 @@ void CharacterStudioShell::process_mcp_commands(
                     morphs[c.name] = {{"value", c.value}, {"pinned", c.pinned}};
                 }
                 summary = {
-                    {"slug", doc.name}, {"display_name", package_.identity.display_name},
-                    {"workspace", "imported"}, {"character_path", path_utf8(character_path_)},
+                    {"slug", motion_.has_body ? package_.identity.slug : doc.name}, {"display_name", package_.identity.display_name},
+                    {"workspace", motion_.has_body ? "gnm_body" : "imported"}, {"character_path", path_utf8(character_path_)},
                     {"project_directory", path_utf8(project_directory_)}, {"pose_path", path_utf8(doc.pose_path)},
                     {"vertex_count", doc.vertex_count}, {"triangle_count", doc.triangle_count},
                     {"bone_count", doc.skeleton.bones.size()}, {"submesh_count", doc.parts.size()},
@@ -3397,6 +3440,27 @@ void CharacterStudioShell::process_mcp_commands(
             if (it->pinned) it->value = value.get<float>();
             mark_package_dirty();
             send_ok(Json{{"name", it->name}, {"pinned", it->pinned}});
+        } else if (call_name == "delete_character" || call_name == "restore_character") {
+            try {
+                const bool restore = call_name == "restore_character";
+                const auto target = call_args.value("path",std::string{});
+                CharacterTrashEntry entry;
+                if (restore) {
+                    const auto it = std::ranges::find_if(motion_.trash,[&](const auto& item) {
+                        return path_utf8(project_directory_/item.document) == target;
+                    });
+                    if (it == motion_.trash.end()) { send_err(-32602,"Select a path from Trash."); continue; }
+                    entry = *it;
+                } else {
+                    if (target.empty() || target != path_utf8(character_path_)) {
+                        send_err(-32602,"Confirm with the exact active_character path.");
+                        continue;
+                    }
+                    entry = motion_.active_entry(*this);
+                }
+                motion_.change_trash(*this,tool,entry,restore);
+                send_ok(Json{{"path",target},{"in_trash",!restore},{"active_character",path_utf8(character_path_)}});
+            } catch (const std::exception& e) { send_err(-32000,e.what()); }
         } else if (call_name == "list_project_characters") {
             refresh_project_characters();
             Json chars_arr = Json::array();
@@ -3406,10 +3470,14 @@ void CharacterStudioShell::process_mcp_commands(
                     {"path", path_utf8(entry.path)},
                 });
             }
+            Json trash = Json::array();
+            for (const auto& item : motion_.trash)
+                trash.push_back({{"path",path_utf8(project_directory_/item.document)},{"hidden",item.hidden}});
             send_ok(Json{
                 {"project_directory", path_utf8(project_directory_)},
                 {"active_character", path_utf8(character_path_)},
                 {"characters", chars_arr},
+                {"trash", trash},
             });
         } else if (call_name == "load_character") {
             const std::string path_str = call_args.value("path", std::string{});
@@ -3433,9 +3501,24 @@ void CharacterStudioShell::process_mcp_commands(
             } else {
                 send_err(-32000, err);
             }
+        } else if (call_name == "edit_gnm_body") {
+            if (motion_.build_body(*this,call_args.contains("params") ? call_args.at("params") : call_args))
+                send_ok(motion_.summary(*this));
+            else send_err(-32000,motion_.last_error);
         } else if (call_name == "new_character") {
             const std::string slug_str = call_args.value("slug", std::string{"new_character"});
             const std::string name_str = call_args.value("name", std::string{"New Character"});
+            if (call_args.value("base_model","gnm_body")=="gnm_body") {
+                auto options=call_args.value("params",Json::object());
+                if (!options.is_object()) { send_err(-32602,"Invalid GNM Body parameters."); continue; }
+                for (const auto* key : {"seed","face_seed","height"})
+                    if (call_args.contains(key)) options[key]=call_args.at(key);
+                auto slug=sanitize_character_slug(slug_str);
+                if (motion_.build_body(*this,options,slug.empty() ? "hero" : slug,name_str))
+                    send_ok(motion_.summary(*this));
+                else send_err(-32000,motion_.last_error);
+                continue;
+            }
             const std::string gender_str = call_args.value("gender", std::string{"female"});
             const std::string role_str = call_args.value("role", std::string{"npc"});
             const auto base = parse_character_base_model(call_args.value("base_model", "classic"));
@@ -3457,8 +3540,8 @@ void CharacterStudioShell::process_mcp_commands(
             const std::filesystem::path target_path =
                 default_character_package_path(project_directory_, final_slug);
             std::error_code ec;
-            if (std::filesystem::exists(target_path,ec) || ec) {
-                send_err(-32602,"A character with this slug already exists.");
+            if (std::filesystem::exists(target_path,ec) || ec || trashed_package(project_directory_,target_path.filename())) {
+                send_err(-32602,"A character with this slug already exists in the project or Trash.");
                 continue;
             }
             apply_new_character(std::move(new_pkg), target_path, tool);
@@ -3488,7 +3571,7 @@ void CharacterStudioShell::process_mcp_commands(
             if (save_character(err)) {
                 Json result = {{"saved", true}, {"path", path_utf8(revision ? motion_.profile_path :
                     imported_ ? imported_->pose_path : character_path_)}};
-                if (imported_ && motion_.source.contains("original_model"))
+                if (imported_ && (motion_.has_body || motion_.source.contains("original_model")))
                     result["game_model"] = path_utf8(character_path_);
                 else if (!imported_ && last_cook_report_)
                     result["game_model"] = path_utf8(project_directory_/"assets"/last_cook_report_->model_asset_relative);

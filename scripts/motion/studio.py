@@ -37,6 +37,31 @@ def normalize(q):
     return q / norm
 
 
+def support_feet(bones, p, q):
+    """Lift a penetrating GNM sole, preserving airborne frames and horizontal motion."""
+    offsets = np.asarray([b['offset'] for b in bones[:30]])
+    def rotate(r, v):
+        a = r[:, :3]
+        return v + 2*np.cross(a, np.cross(a, v) + r[:, 3:]*v)
+    floor = np.zeros(len(p))
+    for start in (22, 26):
+        position, rotation = p.copy(), q[:, 0]
+        rest_y = offsets[0, 1]
+        length = offsets[start+3, 2]
+        for k in range(start, start+4):
+            position += rotate(rotation, offsets[k])
+            rotation = product(rotation, q[:, k])
+            rest_y += offsets[k, 1]
+            if k < start+2:
+                continue
+            # Heel and ball follow the foot, toe pads follow the toe joint.
+            for reach in ((-.32, .90) if k == start+2 else (.0, .38)):
+                for side in (-.23, .23):
+                    sole = rotate(rotation, [side*length, -rest_y, reach*length])
+                    floor = np.minimum(floor, position[:, 1]+sole[:, 1])
+    p[:, 1] -= floor
+
+
 def retarget(job, p, q, baked):
     """Convert absolute joint orientations between the T and lowered-arm bind spaces."""
     bones = job['bones']
@@ -49,16 +74,24 @@ def retarget(job, p, q, baked):
         raise ValueError('Expected a finite SOMA-30 motion')
     q = normalize(q)
     lowered = legacy or (soma and abs(bones[12]['offset'][1]) > abs(bones[12]['offset'][0]))
-    if lowered != baked:
+    # The GNM bind is between SOMA's T pose and the fully lowered pose
+    # used by packed game keys. Rotate by the actual half angle.
+    fitted = soma and 'gnm_hip_m' in job
+    if fitted or lowered != baked:
         correction = np.zeros((30, 4))
         correction[:, 3] = 1
         for arm, sign in [(11, 1), (17, -1)]:
             angle = sign * (1 if lowered else -1) * np.pi / 4
+            if fitted:
+                x, y, _ = bones[arm+1]['offset']
+                angle = sign * .5 * (np.arctan2(-y, abs(x)) - (np.pi/2 if baked else 0.))
             correction[arm:arm+5] = (0, 0, np.sin(angle), np.cos(angle))
         parent = correction[np.maximum(SOMA['parent'], 0)]
         q = product(product(parent * [-1, -1, -1, 1], q), correction)
     hip = 0 if soma or legacy else names.index('Pelvis')
     p[:, 1] += bones[hip]['offset'][1] - (0.95 if baked else 1.04)
+    if fitted:
+        support_feet(bones, p, q)
     if soma or legacy:
         if legacy:
             # Fold the rotations of missing spine, neck and clavicle joints into their children.
@@ -139,6 +172,9 @@ def blender(job):
 
 def run(job):
     action = job['action']
+    if action == 'body':
+        from gnm_body import create
+        return create(job, SOMA)
     if action == 'face_setup':
         from face_models import install
         return install()

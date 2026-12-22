@@ -294,6 +294,7 @@ StudioMotion::~StudioMotion() = default;
 void StudioMotion::stop() noexcept {
     process.reset();
     identity_edit = applied_identity;
+    body_edit = body;
 }
 
 void StudioMotion::check_face_models() {
@@ -305,6 +306,7 @@ void StudioMotion::check_face_models() {
     };
     // Fast inventory only. The isolated worker authenticates each file before inference.
     gnm_ready = present("gnm_head.npz",53838789) && present("gnm_openxr_head.npz",33613623);
+    body_ready = gnm_ready && present("gnm_body.npz",78725750);
     glr_ready = present("glr.tflite",33359088) && present("glr.json",74506) && present("yunet.onnx",232589);
     gmr_ready = present("gmr.tflite",1872660656) && present("gmr.json",1615);
 }
@@ -332,10 +334,12 @@ bool StudioMotion::studio_head(const Path& head) {
 void StudioMotion::sync_identity(const Path& head) {
     if (head == identity_head) return;
     identity_head = head;
-    editable_identity = head.empty() || studio_head(head);
+    editable_identity = has_portrait || head.empty() || studio_head(head);
     applied_identity = {};
     if (!head.empty() && editable_identity) {
-        const auto recipe = read(head.parent_path() / "gnm_identity.json");
+        const auto recipe = has_portrait ? read(head).value("gnm_portrait",Json::object()) :
+            read(head.parent_path() / "gnm_identity.json");
+        if (has_portrait && field(recipe,"schema")!="nane.gnm.identity.v1") editable_identity=false;
         if (field(recipe, "schema") == "nane.gnm.identity.v1") {
             try {
                 const auto& values = recipe.at("adjustments");
@@ -533,9 +537,137 @@ void StudioMotion::identity_panel(CharacterStudioShell& s) {
         edit = applied_identity;
 }
 
+bool StudioMotion::build_body(CharacterStudioShell& s, const Json& params, std::string slug, std::string name) {
+    if (process) { last_error = "Finish or cancel the current job."; return false; }
+    if (slug.empty() && (!has_body || profile_path.empty())) {
+        last_error = "Open a GNM Body character in project assets first.";
+        return false;
+    }
+    if (!params.is_object()) { last_error = "Expected GNM Body parameters."; return false; }
+    Json merged = slug.empty() ? Json(body) : Json::object();
+    merged.update(params);
+    return start(s, {{"action","body"},{"slug",slug},{"name",name},{"params",merged},{"revision",s.package_revision_}});
+}
+
+void StudioMotion::body_panel(CharacterStudioShell& s, bool properties) {
+    const bool face = page == StudioPanel::face;
+    auto& p = body_edit;
+    bool apply = false;
+    ImGui::BeginDisabled(process || profile_path.empty());
+    auto slider = [&](const char* label, float& v, float lo=-1.f, float hi=1.f) {
+        apply |= studio::parameter(label,&v,lo,hi).finished;
+    };
+    auto seed_control = [&](int& value, float& variation) {
+        studio::property(face ? "Face seed" : "Body seed");
+        ImGui::SetNextItemWidth(std::max(64.f, ImGui::GetContentRegionAvail().x-102.f));
+        if (ImGui::InputInt("##seed",&value,0,0)) value = std::max(0,value);
+        apply |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SameLine();
+        if (ImGui::Button("New seed",{-1,0})) {
+            value = static_cast<int>((std::uint32_t(value)*1664525u+1013904223u)&0x7fffffffu);
+            if (!variation) variation = .68f;
+            apply = true;
+        }
+        slider("Variation",variation,0.f,1.f);
+    };
+    ImGui::PushID(face ? "BodyFace" : "BodyShape");
+    if (face && has_portrait) {
+        slider("Head size",p.head);
+    } else if (face) {
+        if (studio::section("GNM Body   /   Face")) {
+            seed_control(p.face_seed,p.face_variation);
+            slider("Head size",p.head);
+            for (const auto& [label,color] : {std::pair{"Skin",p.skin.data()},std::pair{"Eyes",p.eyes.data()},
+                                              std::pair{"Hair",p.hair.data()}}) {
+                ImGui::ColorEdit3(label,color,ImGuiColorEditFlags_NoInputs);
+                apply |= ImGui::IsItemDeactivatedAfterEdit();
+            }
+        }
+    } else if (!properties) {
+        if (studio::section("GNM Body   /   Identity")) {
+            seed_control(p.seed,p.variation);
+            slider("Height (m)",p.height,1.40f,2.15f);
+            const bool reset_body=ImGui::SmallButton("Reset body");
+            ImGui::SameLine();
+            const bool slim=ImGui::SmallButton("Slim");
+            ImGui::SameLine();
+            const bool athletic=ImGui::SmallButton("Athletic");
+            ImGui::SameLine();
+            const bool broad=ImGui::SmallButton("Broad");
+            if (reset_body || slim || athletic || broad) {
+                Body reset;
+                if (!reset_body) {
+                    reset.seed=p.seed;
+                    reset.variation=p.variation;
+                    reset.height=p.height;
+                    reset.shoulders=slim ? -.26f : athletic ? .62f : .85f;
+                    reset.waist=slim ? -.53f : athletic ? -.28f : .57f;
+                    reset.chest=slim ? -.34f : athletic ? .35f : .67f;
+                    reset.arms=slim ? -.4f : .56f;
+                    reset.thighs=slim ? -.33f : .26f;
+                    reset.calves=slim ? -.24f : .28f;
+                    reset.hips=broad ? .35f : 0.f;
+                }
+                reset.face_seed=p.face_seed;
+                reset.face_variation=p.face_variation;
+                reset.face_pca=p.face_pca;
+                reset.head=p.head;
+                reset.skin=p.skin;
+                reset.hair=p.hair;
+                reset.eyes=p.eyes;
+                p=reset;
+                apply=true;
+            }
+            ImGui::TextDisabled("Presets reset proportions and PCA offsets");
+            if (!has_portrait && ImGui::SmallButton("Rebuild default materials"))
+                start(s,{{"action","body"},{"params",body},{"refresh_materials",true},
+                         {"revision",s.package_revision_}});
+        }
+        if (studio::section("Frame")) {
+            slider("Shoulders",p.shoulders);
+            slider("Torso length",p.torso);
+            slider("Neck length",p.neck);
+            slider("Pelvis width",p.pelvis);
+        }
+    } else {
+        if (studio::section("Volume")) {
+            slider("Chest",p.chest);
+            slider("Waist",p.waist);
+            slider("Hips",p.hips);
+            slider("Arms",p.arms);
+            slider("Thighs",p.thighs);
+            slider("Calves",p.calves);
+        }
+        if (studio::section("Limbs")) {
+            slider("Upper arm",p.upper_arm);
+            slider("Forearm",p.forearm);
+            slider("Thigh length",p.thigh);
+            slider("Shin length",p.shin);
+            slider("Hand size",p.hands);
+            slider("Foot size",p.feet);
+        }
+    }
+    if (properties && !(face && has_portrait) &&
+        studio::section(face ? "Face PCA offsets (100)" : "Body PCA offsets (100)", false)) {
+        auto& index = face ? face_page : body_page;
+        auto& values = face ? p.face_pca : p.body_pca;
+        ImGui::SliderInt("Page",&index,1,10,"%d / 10",ImGuiSliderFlags_AlwaysClamp);
+        for (int i=(index-1)*10; i<index*10; ++i) {
+            char label[32]{};
+            std::snprintf(label,sizeof(label),"%s_%03d",face ? "face" : "body",i);
+            slider(label,values[i],-3.f,3.f);
+        }
+        if (ImGui::SmallButton("Clear offsets")) { values={}; apply=true; }
+    }
+    ImGui::PopID();
+    ImGui::EndDisabled();
+    if (profile_path.empty()) ImGui::TextWrapped("To edit, open the character inside project assets.");
+    if (apply && !process && !build_body(s,p)) p=body;
+}
+
 void StudioMotion::face_panel(CharacterStudioShell& s) {
     ImGui::BeginDisabled(process != nullptr);
-    const bool installed = gnm_ready && glr_ready && gmr_ready;
+    const bool installed = body_ready && glr_ready && gmr_ready;
     if (studio::section("Google face models   /   v4", !installed)) {
         const auto status = [](bool ready, const char* label) {
             ImGui::TextColored(ready ? studio::blue : studio::muted, "%-9s", ready ? "Installed" : "Missing");
@@ -543,20 +675,21 @@ void StudioMotion::face_panel(CharacterStudioShell& s) {
             ImGui::TextUnformatted(label);
         };
         status(gnm_ready, "GNM Head + OpenXR   /   Shape");
+        status(body_ready, "GNM Body   /   Character");
         status(gmr_ready, "GMR   /   Photo");
         status(glr_ready, "GLR Small + YuNet   /   Tracking");
-        if (studio::action(installed ? "Verify models" : "Install all models   /   1.99 GB"))
+        if (studio::action(installed ? "Verify models" : "Install all models   /   2.07 GB"))
             start(s, {{"action","face_setup"}});
         ImGui::TextDisabled("Local processing   /   No account needed");
     }
-    if (studio::section(s.imported_ ? "Replace head" : "Create head")) {
+    if (studio::section(has_body ? "GNM Head on Body" : s.imported_ ? "Replace head" : "Create head")) {
         if (s.imported_) {
             if (ImGui::Button("Use saved GNM head...", {-1,0})) {
                 auto p = pick(s.window_.handle, L"Studio GNM head\0head.naneasset.json\0",
                               s.project_directory_ / "characters/heads");
                 if (!p.empty()) start(s, {{"action","face_head"},{"source",utf8(p)}});
             }
-            if (!s.package_.gnm_head.empty()) {
+            if (has_portrait || !s.package_.gnm_head.empty()) {
                 if (ImGui::Button("Restore original head", {-1,0})) {
                     try { restore_import(s); }
                     catch (const std::exception& e) { last_error = e.what(); }
@@ -566,7 +699,10 @@ void StudioMotion::face_panel(CharacterStudioShell& s) {
                         ImGui::SetClipboardText(utf8(game_model(s)).c_str());
                 }
             }
-            ImGui::TextWrapped("Save updates the game model at its existing path and keeps the original rig. Reopen it here to edit GNM and animate the face.");
+            if (has_body) ImGui::TextWrapped(has_portrait ?
+                "GNM Head active. Edit its seed and 253 coefficients in Properties." :
+                "Fit a photo or reuse a saved portrait. The body stays editable.");
+            else ImGui::TextWrapped("Save updates the game model at its existing path and keeps the original rig. Reopen it here to edit GNM and animate the face.");
         }
         ImGui::BeginDisabled(!gnm_ready);
         if (ImGui::Button("New GNM head"))
@@ -691,6 +827,7 @@ StudioMotion::Json StudioMotion::generation(std::string action) const {
 
 void StudioMotion::scan(CharacterStudioShell& s) {
     const auto& root = s.project_directory_;
+    trash = read_character_trash(root);
     const auto assets = root / "assets";
     project = field(read(root / "project.naneproject.json"), "name", utf8(root.filename()));
     const auto manifest = read(root / "art/characters/studio.json");
@@ -714,7 +851,9 @@ void StudioMotion::scan(CharacterStudioShell& s) {
         const auto skin = path(field(meta, "skeleton"));
         if (skin.empty() || !inside(assets, p.parent_path()/skin)) continue;
         const auto recipe = p.parent_path() / "source" / (stem.wstring() + L".nanechar.json");
-        if (file(recipe) && file(root / "characters" / recipe.filename())) continue;
+        if (file(recipe) && (file(root / "characters" / recipe.filename()) ||
+                            trashed_package(root,recipe.filename()))) continue;
+        if (std::ranges::find(trash,CharacterTrashEntry{p.lexically_relative(root),true}) != trash.end()) continue;
         if (!humanoid(p.parent_path()/skin) && !file(recipe) && p.parent_path().parent_path() != assets / "characters") continue;
         const auto profile = read(p.parent_path() / (stem.wstring() + L".studio.json"));
         s.project_characters_.push_back({p, field(profile, "name", name)});
@@ -925,9 +1064,29 @@ bool StudioMotion::start(CharacterStudioShell& s, Json request) {
     try {
         const auto action = field(request,"action");
         const bool face = action.starts_with("face_");
+        const bool shape = action == "body";
+        if (shape && has_body && field(request,"slug").empty()) {
+            const auto source_model=utf8(s.imported_->root/path(s.imported_->model));
+            if (!request.contains("refresh_materials")) request["material_source"]=source_model;
+            if (has_portrait && !request.contains("restore") &&
+                (!request.contains("portrait") || field(request.at("portrait"),"action")=="face_identity"))
+                request["previous_body"]=source_model;
+        }
         if (face) {
             page = StudioPanel::face;
             if (action == "face_head" || action == "face_identity") {
+                if (has_body) {
+                    if (profile_path.empty()) throw std::runtime_error("Open a GNM Body character in project assets.");
+                    if (action=="face_identity" && !has_portrait)
+                        throw std::runtime_error("Attach a GNM Head first or use the Body face seed.");
+                    const auto input=path(field(request,"source"));
+                    if (ImportedCharacter::accepts(input)) {
+                        if (!studio_head(input)) throw std::runtime_error("Select a Studio GNM head.naneasset.json.");
+                        request["link"]=utf8(input);
+                    }
+                    return start(s,{{"action","body"},{"params",body},{"portrait",std::move(request)},
+                                    {"revision",s.package_revision_}});
+                }
                 if (s.imported_) {
                     if (profile_path.empty()) throw std::runtime_error("Open a skinned character in the project's assets folder.");
                     if (graft_base.empty() || !file(graft_base))
@@ -965,12 +1124,14 @@ bool StudioMotion::start(CharacterStudioShell& s, Json request) {
                 request["model_path"]=model_path.data();
             }
         }
-        if (action != "install" && action != "face_setup" && action != "blend" && action != "keys" && action != "npz" && directory.empty())
+        if (!shape && action != "install" && action != "face_setup" && action != "blend" && action != "keys" && action != "npz" && directory.empty())
             throw std::runtime_error("Open a character in this project before saving a take.");
         std::string error;
         if (!s.motion_dir_.create("nane_motion", error)) throw std::runtime_error(error);
         const auto& dir = s.motion_dir_.dir;
-        if (!face && action != "install" && action != "blend") request["bones"] = bones_json(s.active_skeleton());
+        if (!shape && !face && action != "install" && action != "blend") request["bones"] = bones_json(s.active_skeleton());
+        if (has_body && (action=="generate" || action=="npz" || action=="keys"))
+            request["gnm_hip_m"]=s.active_skeleton().bones.front().local_bind_translation.y;
         if (action == "export") {
             const auto& clips = s.preview_clips_;
             const auto it = std::ranges::find(clips,s.preview_clip(),&AnimationClip::name);
@@ -987,13 +1148,13 @@ bool StudioMotion::start(CharacterStudioShell& s, Json request) {
         write(dir/"request.json",request);
         auto next = std::make_unique<Process>();
         next->generation = action == "generate";
-        next->head = action == "face_identity" || action == "face_head";
+        next->head = shape || action == "face_identity" || action == "face_head";
         next->request = std::move(request);
         next->character = s.character_path_;
         next->run(dir);
         next->started = std::chrono::steady_clock::now();
         process = std::move(next);
-        notice = building_head() ? "Building GNM head..." :
+        notice = shape ? "Building GNM Body..." : building_head() ? "Building GNM head..." :
             generating() ? "Starting Kimodo..." : "Starting " + action + "...";
         return true;
     } catch (const std::exception& e) {
@@ -1035,6 +1196,31 @@ void StudioMotion::select(CharacterStudioShell& s, const Take& take) {
         s.preview_paused_ = false;
         page = StudioPanel::animations;
     } catch (const std::exception& e) { last_error = e.what(); }
+}
+
+void StudioMotion::layer_face(CharacterStudioShell& s, const std::string& label) {
+    last_error.clear();
+    try {
+        if (!has_body || current.empty() || original.tracks.empty() || field(info,"action")=="face_video")
+            throw std::runtime_error("Select a body motion on a GNM Body character.");
+        const auto it=std::ranges::find(takes,label,&Take::label);
+        if (it==takes.end() || removed.contains(label) || !it->job.contains("settings") ||
+            field(it->job.at("settings"),"action")!="face_video")
+            throw std::runtime_error("Select a saved face video take.");
+        AnimationClip capture;
+        std::string error;
+        if (!read_face_take(path(field(it->job,"source")),capture,error)) throw std::runtime_error(error);
+        // Align the start of each take. Keep the last expression if the
+        // recording is shorter. Never modify either library asset.
+        auto overlay=trim_face(capture,0.f,original.duration_seconds,1.f,loop);
+        if (!bind_face_take(s.active_skeleton(),overlay,error)) throw std::runtime_error(error);
+        std::erase_if(original.tracks,[](const auto& track){return track.bone_name.starts_with("morph:");});
+        for (auto& track : overlay.tracks) original.tracks.push_back(std::move(track));
+        info["face_layer"]=label;
+        update_preview(s);
+        s.set_preview_paused(false);
+        notice="Face layered on body. Save as copy to keep both tracks.";
+    } catch (const std::exception& e) { last_error=e.what(); }
 }
 
 void StudioMotion::update_preview(CharacterStudioShell& s) {
@@ -1088,6 +1274,12 @@ void StudioMotion::update_preview(CharacterStudioShell& s) {
             target.push_back({clip.duration_seconds,end});
         };
         trim(track.translations,t.translations,a.local[idx].translation,b.local[idx].translation);
+        // Saved Kimodo keys use absolute hip height. Preserve the source
+        // and rebase only the preview when a new body changes leg length.
+        if (has_body && idx==0 && info.contains("gnm_hip_m") && info.at("gnm_hip_m").is_number()) {
+            const auto delta=skeleton.bones.front().local_bind_translation.y-info.at("gnm_hip_m").get<float>();
+            for (auto& key : t.translations) key.value.y+=delta;
+        }
         trim(track.rotations,t.rotations,a.local[idx].rotation,b.local[idx].rotation);
         trim(track.scales,t.scales,a.local[idx].scale,b.local[idx].scale);
         if (in_place && !t.bone_name.starts_with("morph:") &&
@@ -1120,6 +1312,8 @@ void StudioMotion::save_copy(CharacterStudioShell& s) {
         const auto folder = unique_folder(s.project_directory_,directory,clip.name);
         std::string error;
         auto settings = info;
+        if (has_body && settings.contains("gnm_hip_m"))
+            settings["gnm_hip_m"]=s.active_skeleton().bones.front().local_bind_translation.y;
         settings.update({{"source_clip",current},{"name",clip.name},{"first",first},{"last",last},
                          {"speed",speed},{"loop",loop},{"in_place",in_place}});
         write(folder/"settings.json",settings);
@@ -1155,9 +1349,50 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
         const auto action = field(request,"action");
         last_error.clear();
         notice.clear();
-        if (action == "face_setup") {
+        if (action == "body") {
             check_face_models();
-            if (!(gnm_ready && glr_ready && gmr_ready)) throw std::runtime_error("Incomplete face model installation.");
+            if (!same || request.at("revision") != s.package_revision_)
+                throw std::runtime_error("Character changed during generation. Your edits were kept.");
+            const auto slug = field(request,"slug");
+            const auto generated = work/"portrait/body.naneasset.json";
+            if (slug.empty()) {
+                if (!has_body || !s.imported_) throw std::runtime_error("Reopen the GNM body first.");
+                fs::rename(generated,work/"portrait/studio.naneasset.json");
+                fs::rename(work/"portrait",work/"graft");
+                preview_import(s,work/"graft/studio.naneasset.json",true);
+                s.gnm_edit_dir_=std::move(workspace);
+                imported_head_dirty=true;
+                s.mark_package_dirty();
+                if (request.contains("portrait") || request.contains("restore")) s.focus_camera_face();
+                notice=has_portrait ? "GNM Head and Body updated. Save to keep this shape." :
+                    "GNM Body preview updated. Save to keep this shape.";
+            } else {
+                const auto out=unique_folder(s.project_directory_,s.project_directory_/"assets/characters",slug);
+                const auto dest=out/(out.filename().wstring()+L".naneasset.json");
+                try {
+                    for (const auto& item : fs::directory_iterator(generated.parent_path())) {
+                        if (item.path()==generated) continue;
+                        if (!fs::is_regular_file(item.symlink_status()))
+                            throw std::runtime_error("Unexpected GNM Body output.");
+                        fs::copy_file(item.path(),out/item.path().filename());
+                    }
+                    fs::copy_file(executable_directory().value()/"character_studio/LICENSES/GOOGLE_GNM.txt",
+                                  out/"GOOGLE_GNM.txt");
+                    write(out/(out.filename().wstring()+L".studio.json"),{{"name",field(request,"name",slug)}});
+                    fs::copy_file(generated,dest);
+                    std::string error;
+                    if (!s.load_character_file(dest,tool,error)) throw std::runtime_error(error);
+                } catch (...) {
+                    std::error_code ec;
+                    fs::remove_all(out,ec);
+                    if (ec) throw std::runtime_error("Could not clear incomplete body at "+utf8(out)+": "+ec.message());
+                    throw;
+                }
+                notice="Created "+utf8(out.filename())+" / GNM Body";
+            }
+        } else if (action == "face_setup") {
+            check_face_models();
+            if (!(body_ready && glr_ready && gmr_ready)) throw std::runtime_error("Incomplete face model installation.");
             notice = "GNM, GLR Small and GMR verified";
         } else if (action == "face_head" || action == "face_identity") {
             if (!same || request.at("revision") != s.package_revision_ || request.contains("body") != s.imported_.has_value())
@@ -1360,6 +1595,7 @@ bool StudioMotion::saves_game_model(const CharacterStudioShell& s) const {
 }
 
 StudioMotion::Path StudioMotion::game_model(const CharacterStudioShell& s) const {
+    if (has_body) return s.character_path_;
     if (!pending_import(s) && source.contains("original_model")) return s.character_path_;
     return s.imported_->pose_path.parent_path()/"game.naneasset.json";
 }
@@ -1367,6 +1603,15 @@ StudioMotion::Path StudioMotion::game_model(const CharacterStudioShell& s) const
 void StudioMotion::bind_imported_head(CharacterStudioShell& s, const Path& asset) {
     s.package_.gnm_head.clear();
     const auto meta = read(asset);
+    has_body = false;
+    if (meta.contains("gnm_body")) {
+        try {
+            body_edit = body = meta.at("gnm_body").get<Body>();
+            has_body = true;
+        } catch (const Json::exception&) {
+            last_error = "Invalid GNM Body parameters. Shape editing is disabled.";
+        }
+    }
     if (meta.contains("studio_gnm") && meta["studio_gnm"] == true) {
         s.package_.gnm_head = asset.parent_path()/"portrait/head.naneasset.json";
         if (meta.contains("gnm_source") || asset == active_model(s.character_path_)) {
@@ -1378,10 +1623,11 @@ void StudioMotion::bind_imported_head(CharacterStudioShell& s, const Path& asset
                 graft_base.clear();
         }
     } else graft_base = asset;
-    sync_identity(s.package_.gnm_head);
+    has_portrait=has_body && meta.contains("gnm_portrait");
+    sync_identity(has_portrait ? asset : s.package_.gnm_head);
 }
 
-void StudioMotion::preview_import(CharacterStudioShell& s, const Path& asset) {
+void StudioMotion::preview_import(CharacterStudioShell& s, const Path& asset, bool reshape) {
     ImportedCharacter next;
     std::string error;
     if (!next.load(asset,error)) throw std::runtime_error(error);
@@ -1395,9 +1641,9 @@ void StudioMotion::preview_import(CharacterStudioShell& s, const Path& asset) {
     for (std::size_t i=0; i<count; ++i) {
         const auto& a = prior.skeleton.bones[i];
         const auto& b = next.skeleton.bones[i];
-        if (a.name != b.name || a.parent_index != b.parent_index || a.inverse_bind_matrix != b.inverse_bind_matrix ||
+        if (a.name != b.name || a.parent_index != b.parent_index || (!reshape && (a.inverse_bind_matrix != b.inverse_bind_matrix ||
             a.local_bind_translation != b.local_bind_translation || a.local_bind_rotation != b.local_bind_rotation ||
-            a.local_bind_scale != b.local_bind_scale)
+            a.local_bind_scale != b.local_bind_scale)))
             throw std::runtime_error("Incompatible bind pose at " + a.name);
     }
     for (auto& c : next.controls) {
@@ -1406,6 +1652,9 @@ void StudioMotion::preview_import(CharacterStudioShell& s, const Path& asset) {
     }
     const auto t = s.preview_time_;
     const auto paused = s.preview_paused_;
+    const auto target = s.orbit_target_;
+    const float distance=s.orbit_distance_, azimuth=s.orbit_azimuth_, elevation=s.orbit_elevation_;
+    const auto ratio=next.extent.y/prior.extent.y;
     const bool drop_face = next.controls.empty() && field(info,"action")=="face_video";
     next.clips.clear(); // The current document already owns the unmodified clips.
     s.imported_ = std::move(next);
@@ -1419,13 +1668,28 @@ void StudioMotion::preview_import(CharacterStudioShell& s, const Path& asset) {
         s.set_preview_clip("");
     }
     s.rebuild_preview_assets();
+    if (reshape && !current.empty()) update_preview(s);
     if (!drop_face) s.set_preview_time(t);
     s.preview_paused_ = paused || drop_face;
+    if (reshape) {
+        s.orbit_target_=target*ratio;
+        s.orbit_distance_=distance*ratio;
+        s.orbit_azimuth_=azimuth;
+        s.orbit_elevation_=elevation;
+        s.update_orbit_camera();
+        return;
+    }
     s.focus_camera_face();
     page = StudioPanel::face;
 }
 
 void StudioMotion::restore_import(CharacterStudioShell& s) {
+    if (has_portrait) {
+        if (profile_path.empty() || !start(s,{{"action","body"},{"params",body},{"restore",true},
+                                               {"revision",s.package_revision_}}))
+            throw std::runtime_error("Cannot restore the original Body head right now.");
+        return;
+    }
     if (!s.imported_ || s.package_.gnm_head.empty() || graft_base.empty())
         throw std::runtime_error("Open a character with a replaced head first.");
     preview_import(s, graft_base);
@@ -1464,7 +1728,7 @@ bool StudioMotion::save_import(CharacterStudioShell& s, std::string& error) {
         profile["history"].push_back(field(profile,"active"));
         auto target = graft_base;
         ImportedCharacter saved;
-        const bool restoring_head = s.package_.gnm_head.empty();
+        const bool restoring_head = !has_body && s.package_.gnm_head.empty();
         if (!restoring_head) {
             if (!s.imported_->save_pose(error)) return false;
             folder = unique_folder(s.project_directory_,base/"_studio_versions"/doc.stem().stem(),"gnm");
@@ -1479,11 +1743,13 @@ bool StudioMotion::save_import(CharacterStudioShell& s, std::string& error) {
             }
             const auto license = executable_directory().value()/"character_studio/LICENSES/GOOGLE_GNM.txt";
             fs::copy_file(license,folder/"GOOGLE_GNM.txt");
-            fs::copy_file(license,folder/"portrait/GOOGLE_GNM.txt");
+            if (!has_body) fs::copy_file(license,folder/"portrait/GOOGLE_GNM.txt");
             target = folder/"studio.naneasset.json";
-            auto meta = read(target);
-            meta["gnm_source"] = graft_base == doc ? "" : utf8(graft_base.lexically_relative(base));
-            write(target,meta);
+            if (!has_body) {
+                auto meta = read(target);
+                meta["gnm_source"] = graft_base == doc ? "" : utf8(graft_base.lexically_relative(base));
+                write(target,meta);
+            }
             if (!saved.load(target,error)) throw std::runtime_error(error);
         }
         profile["active"] = target == doc ? "" : utf8(target.lexically_relative(base));
@@ -1496,7 +1762,7 @@ bool StudioMotion::save_import(CharacterStudioShell& s, std::string& error) {
             s.imported_->pose_path = std::move(saved.pose_path);
             bind_imported_head(s,target);
             s.rebuild_preview_assets();
-            s.focus_camera_face();
+            if (!has_body || page==StudioPanel::face) s.focus_camera_face();
             s.gnm_edit_dir_.reset();
         }
         imported_head_dirty = false;
@@ -1593,7 +1859,14 @@ void StudioMotion::blender_panel(CharacterStudioShell& s,ICharacterStudioTool& t
     try {
         const auto linked = field(source,"blend");
         const auto src = s.project_directory_/path(linked);
-        if (linked.empty()) {
+        if (has_body) {
+            ImGui::TextDisabled("GNM Body   /   SOMA-30");
+            if (source.contains("history") && !source["history"].empty()) {
+                ImGui::BeginDisabled(s.package_dirty_);
+                if (ImGui::SmallButton("Undo saved shape")) undo_blend(s,tool);
+                ImGui::EndDisabled();
+            }
+        } else if (linked.empty()) {
             ImGui::TextDisabled("No Blender source linked");
         } else {
             ImGui::TextWrapped("%s",utf8(src.filename()).c_str());
@@ -1615,7 +1888,7 @@ void StudioMotion::blender_panel(CharacterStudioShell& s,ICharacterStudioTool& t
                 }
             }
         }
-        if (ImGui::SmallButton(linked.empty() ? "Link .blend..." : "Relink...")) {
+        if (!has_body && ImGui::SmallButton(linked.empty() ? "Link .blend..." : "Relink...")) {
             auto p=pick(s.window_.handle,L"Blender character\0*.blend\0",s.project_directory_);
             if (!p.empty()) {
                 auto profile=source;
@@ -1643,6 +1916,70 @@ void StudioMotion::blender_panel(CharacterStudioShell& s,ICharacterStudioTool& t
     } catch (const std::exception& e) { last_error=e.what(); }
 }
 
+CharacterTrashEntry StudioMotion::active_entry(const CharacterStudioShell& s) const {
+    const auto& root = s.project_directory_;
+    const auto doc = fs::absolute(s.character_path_).lexically_normal();
+    const auto folder = doc.parent_path();
+    // Opening a cooked Studio model without its original package redirects
+    // to its source snapshot. Hide the model that the browser discovered.
+    if (!s.imported_ && folder.filename() == "source" &&
+        folder.parent_path().parent_path() == root/"assets/characters" &&
+        folder.parent_path().filename() == doc.stem().stem()) {
+        const auto cooked = folder.parent_path()/(folder.parent_path().filename().wstring()+L".naneasset.json");
+        return {cooked.lexically_relative(root),true};
+    }
+    const bool generated = has_body && folder.parent_path() == root/"assets/characters" &&
+        folder.filename() == doc.stem().stem() && file(folder/"GOOGLE_GNM.txt");
+    return {doc.lexically_relative(root),s.imported_.has_value() && !generated};
+}
+
+void StudioMotion::change_trash(CharacterStudioShell& s, ICharacterStudioTool& tool,
+                                CharacterTrashEntry entry, bool restore) {
+    if (process || s.package_dirty_) throw std::runtime_error("Finish the current job and save changes first.");
+    if (restore) {
+        if (std::ranges::find(trash,entry) == trash.end()) throw std::runtime_error("Character not found in Trash.");
+    } else if (s.character_path_.empty() || entry != active_entry(s)) {
+        throw std::runtime_error("The selected character changed. Select it again.");
+    }
+    change_character_trash(s.project_directory_,entry,restore);
+    const bool switch_document = !restore || s.character_path_.empty();
+    if (!restore) s.character_path_.clear();
+    s.refresh_project_characters();
+    filter.fill(0);
+    std::string error;
+    if (restore) {
+        if (s.character_path_.empty() && !s.load_character_file(s.project_directory_/entry.document,tool,error)) {
+            s.set_status("Restored. Open failed: "+error,EditorTone::warning);
+            return;
+        }
+    } else {
+        if (!s.project_characters_.empty()) {
+            const auto next = s.project_characters_.front().path;
+            static_cast<void>(s.load_character_file(next,tool,error));
+        }
+        if (s.character_path_.empty()) {
+            // No saved document is selected. Never save a placeholder over the
+            // last character or attach its motion library to a new character.
+            s.apply_new_character(make_default_character_package("new_character","New Character"),{},tool);
+            s.package_dirty_ = false;
+            s.update_window_title();
+        }
+    }
+    // A package attaches its takes when its preview is installed. Complete
+    // the switch before another command can edit the old motion directory.
+    if (switch_document && !s.imported_ && s.preview_rebuild_requested_) {
+        s.rebuild_preview_assets();
+        s.preview_rebuild_requested_ = false;
+        if (!s.preview_error_.empty()) return;
+    }
+    if (!error.empty()) {
+        s.set_status("Moved to Trash. Next character could not open: "+error,EditorTone::warning);
+        return;
+    }
+    notice = (restore ? "Restored " : "Moved to Trash: ") + utf8(entry.document.filename());
+    s.set_status(notice,EditorTone::success);
+}
+
 void StudioMotion::library(CharacterStudioShell& s, ICharacterStudioTool& tool) {
     ImGui::TextWrapped("%s",project.c_str());
     ImGui::TextDisabled("%zu characters",s.project_characters_.size());
@@ -1661,6 +1998,53 @@ void StudioMotion::library(CharacterStudioShell& s, ICharacterStudioTool& tool) 
     if (ImGui::Button("Import .blend")) {
         auto p = pick(s.window_.handle,L"Human Generator\0*.blend\0",s.project_directory_);
         if (!p.empty()) start(s,{{"action","blend"},{"source",utf8(p)}});
+    }
+    ImGui::BeginDisabled(s.package_dirty_);
+    ImGui::BeginDisabled(s.character_path_.empty());
+    if (ImGui::Button("Delete...")) {
+        pending_delete = active_entry(s);
+        ImGui::OpenPopup("Delete character?");
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s",s.package_dirty_ ? "Save changes before deleting." : "Delete the selected character");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(trash.empty());
+    if (ImGui::Button("Trash")) ImGui::OpenPopup("Character trash");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    const auto commit = [&](CharacterTrashEntry entry, bool restore) {
+        try { change_trash(s,tool,std::move(entry),restore); }
+        catch (const std::exception& e) { s.set_status(e.what(),EditorTone::danger); }
+        ImGui::CloseCurrentPopup();
+    };
+    ImGui::SetNextWindowSize(ImVec2(440,0),ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Delete character?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("%s",s.package_.identity.display_name.c_str());
+        ImGui::TextWrapped("%s",utf8(pending_delete.document).c_str());
+        ImGui::Separator();
+        ImGui::TextWrapped("%s",pending_delete.hidden ?
+            "Remove this model from the Studio list? The game files will stay in place." :
+            ImportedCharacter::accepts(pending_delete.document) ?
+            "Move this GNM model to Trash? Game references will stop working until you restore it." :
+            "Move the editable character to Trash? Published game files will stay in place.");
+        ImGui::TextWrapped("Animations and materials are kept. You can restore this character from Trash.");
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button("Move to Trash")) commit(pending_delete,false);
+        ImGui::EndPopup();
+    }
+    if (ImGui::BeginPopup("Character trash")) {
+        ImGui::TextDisabled("Select a character to restore");
+        ImGui::Separator();
+        for (const auto& entry : trash) {
+            if (ImGui::Selectable(utf8(entry.document).c_str(),false,ImGuiSelectableFlags_NoAutoClosePopups)) {
+                commit(entry,true);
+                break;
+            }
+        }
+        ImGui::EndPopup();
     }
     if (s.imported_ && !profile_path.empty()) blender_panel(s,tool);
     if (!reference_scenes.empty()) {
@@ -1899,6 +2283,23 @@ void StudioMotion::properties(CharacterStudioShell& s) {
     }
     if (!current.empty() && !original.tracks.empty()) {
         ImGui::TextWrapped("%s   %.2f s   %.1f fps",current.c_str(),original.duration_seconds,original.ticks_per_second);
+        if (has_body && field(info,"action")!="face_video") {
+            const auto layer=info.find("face_layer");
+            const auto* label=layer!=info.end() && layer->is_string() ?
+                layer->get_ref<const std::string&>().c_str() : "Layer face video...";
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::BeginCombo("##face-layer",label)) {
+                bool available=false;
+                for (const auto& take : takes) {
+                    if (removed.contains(take.label) || !take.job.contains("settings") ||
+                        field(take.job.at("settings"),"action")!="face_video") continue;
+                    available=true;
+                    if (ImGui::Selectable(take.label.c_str())) layer_face(s,take.label);
+                }
+                if (!available) ImGui::TextDisabled("Import a video in Face first.");
+                ImGui::EndCombo();
+            }
+        }
         bool changed = ImGui::Checkbox("Loop",&loop);
         ImGui::SameLine();
         changed |= ImGui::Checkbox("In place",&in_place);
@@ -1958,8 +2359,10 @@ StudioMotion::Json StudioMotion::summary(const CharacterStudioShell& s) const {
     for (auto& item : takes) if (!removed.contains(item.label)) labels.push_back(item.label);
     return {{"clips",labels},{"removed_clips",removed},{"selected",current},{"playing",!s.preview_paused_},{"time",s.preview_time_},
         {"busy",bool(process)},{"generating",generating()},
-        {"face_models",{{"gnm",gnm_ready},{"gmr",gmr_ready},{"glr_small",glr_ready}}},
-        {"gnm_identity",{{"editable",editable_identity},{"seed",applied_identity.seed},
+        {"face_models",{{"gnm",gnm_ready},{"gnm_body",body_ready},{"gmr",gmr_ready},{"glr_small",glr_ready}}},
+        {"gnm_body",has_body ? Json(body) : Json(nullptr)},{"document",utf8(s.character_path_)},
+        {"gnm_portrait",has_portrait},
+        {"gnm_identity",{{"editable",(!has_body || has_portrait) && editable_identity},{"seed",applied_identity.seed},
                         {"blend",applied_identity.blend},{"adjustments",applied_identity.adjustments}}},
         {"face_tracking",field(info,"action")=="face_video" && info.contains("tracking") ? info.at("tracking") : Json::object()},
         {"face_takes",s.package_.face_takes.size()},

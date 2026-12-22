@@ -2,7 +2,60 @@
 
 Unified Vulkan 1.3 character creation, wardrobe, surface painting, animation/voice/dialogue authoring, and engine asset cooking application for **nane**.
 
-## Overview
+## Create a character with GNM Body
+
+**+ New** or **Ctrl+N** opens the character generator. **GNM Body v4** is the default.
+Choose a name and independent body and face seeds. **Create** installs the three
+pinned GNM files on first use (up to 166 MB), then builds the character locally.
+Google's [GNM v4 Body preview](https://huggingface.co/google/gnm-v4) supplies the
+joint and vertex identity bases and skin weights. Studio fits a SOMA-30 skeleton,
+retains articulated fingers and transfers 71 facial controls using shared expression
+vertices. The default finish uses a 2048 px body atlas, a separate 1536 px
+face atlas and a 512 px iris texture. Skin, hands, the cropped hair base and
+body surface have tangent-space normal and packed occlusion/roughness maps.
+On an older GNM Body use **Character → Rebuild default materials** and save.
+The finish is part of the surface material. This workflow has no wardrobe fitting.
+
+* **Character** controls height, torso, neck, shoulders and pelvis. **Properties**
+  adjusts regional volume, limb lengths, hands and feet. The presets preserve height
+  and seeds. Use **Body PCA offsets** for the 100 individual body coefficients.
+* **Face → Properties** controls the separate face seed, variation, head size,
+  skin, hair and eye colors, and 100 face coefficients on the native Body head.
+* **Face → GNM Head on Body** accepts a frontal photo, a video frame or a
+  previously saved Studio `head.naneasset.json`. Install the face models in
+  **Google face models / v4** for photo fitting. Set **Neutral at** before
+  choosing a video. **Use photo colors** bakes projected color into the skin.
+  For already saved heads, Studio copies the portrait materials and fit.
+* With GNM Head attached, **GNM identity** edits the seed blend and 253 Head
+  coefficients relative to the original fit. **Original shape** resets edits
+  to that fit. **Restore original head** returns to the native Body head.
+  The face uses the Head UV layout and a verified correspondence of 17,821
+  vertices. The neck transitions to the existing skinned body at the shoulder
+  ring. Reshaping the body preserves the attached face and textures.
+  Save with **Ctrl+S**. The resulting character includes the identity recipe
+  and any baked appearance, so the original image is no longer required.
+* Release a slider or finish entering a number to rebuild the preview. **Ctrl+S**
+  publishes the current shape to the same model path. **Undo saved shape** reopens
+  the previous revision. Keep the model, adjacent `.studio.json` and
+  `_studio_versions` together. The recipe is stored in the model's `gnm_body` field.
+* For walking and talking, generate a take in **Animations**, import a video in
+  **Face**, then reselect the body take and choose **Layer face video…**. The takes
+  start together. Expressions hold at the last sample if the video ends first.
+  **Save as copy** writes a combined clip without changing either source.
+  Studio rebases hip height when reopening a saved Kimodo take on edited proportions.
+  The foot adjustment estimates sole contact on a flat floor. It does not lock feet.
+
+MCP `new_character` defaults to `base_model="gnm_body"` and accepts `params` such as
+`{"seed":103,"height":1.88,"face_seed":73,"shoulders":0.63}`. Poll `animation_state`
+until `busy` is false and check `error`. Use `edit_gnm_body` with partial `params`,
+then `save_character`. Use `create_gnm_head` with a photo, video or saved Studio
+portrait in `path`, then `edit_gnm_identity` or `restore_original_head`. Poll
+`animation_state` after each job. Its `gnm_portrait` flag identifies an attached
+Head. Use `preview_animation`, `layer_face` with a saved face take
+name, and `save_take` to keep the combined performance. Specify a template base
+such as `classic` for the original package workflow.
+
+## Studio templates
 
 All character workflows live in a single native executable (`nane_character_studio.exe` on Windows) sharing one Vulkan 1.3 viewport for skin, eyes and strand hair, tier-specific character rig with optional hair bones, and non-destructive `.nanechar.json` package state:
 
@@ -20,6 +73,16 @@ Select a project in Launcher and open **Character Studio**, or start
 The project browser finds character packages and skinned humanoids under
 `assets`. It groups LODs with the primary asset. Use **+ New** to create a package,
 **Import .blend** for a saved Human Generator character, or choose a character from the list.
+
+To delete the selected character, save any edits, click **Delete...** in **Project
+characters**, check the path and confirm **Move to Trash**. Click **Trash** and
+select a path to restore it. Studio refuses to overwrite an existing document.
+
+- Studio moves an editable package or a generated GNM Body model document to
+  `characters/.trash` in the project. Game references to that GNM model will be
+  unavailable until you restore it. A package's separately cooked assets remain available.
+- Other imported models are hidden from the project list. The game files stay
+  in place. In all cases, Studio keeps materials, versions and animation takes.
 
 **2 x 2** shows Orbit, Front, Side and Back at the same playhead. Drag with the
 right button in Orbit. Double-click a view to inspect that angle individually.
@@ -98,7 +161,7 @@ as data. Previewing or editing a take leaves game assets and runtime IK unchange
 Open a project character and select **Face** next to **Character** and **Animations**.
 Use `--face` to start in that panel. Expand **Google face models / v4** and choose
 **Install all models** once. The package includes the CPU interpreter and video decoder.
-The installer downloads about 1.99 GB of pinned weights to
+The installer downloads about 2.07 GB of pinned weights to
 `%USERPROFILE%\.nane\CharacterStudio\face-v4`. Set `NANE_FACE_HOME` to an absolute
 path for a different location. **Verify models** checks the files against SHA-256
 digests. After installation you can disconnect from the network. Images and videos
@@ -377,6 +440,7 @@ can select coarse locks while keeping the portrait mesh at full detail.
 ## MCP Automation Server (`--mcp-stdio`)
 
 Pass `--mcp-stdio` to expose JSON-RPC 2.0 MCP tools on stdin/stdout (`serverInfo.name = "nane_character_studio"`), including:
+- Pass the exact `active_character` path from `list_project_characters` as `path` to `delete_character`. Use a `path` from the returned `trash` list with `restore_character`.
 - `animation_state` returns `clips` and `removed_clips`. Pass an exact label as `name` to `preview_animation`, `remove_animation` or `restore_animation`.
 - Workspace & project management: `list_project_characters`, `load_character`, `new_character`, `set_workspace_tab`, `cook_character`, `get_character_summary`, `save_character`, `request_quit`
 - AI generators: `ai_generate_full_character`, `ai_generate_body`, `ai_generate_outfit`, `ai_generate_acting`

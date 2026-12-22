@@ -6,11 +6,12 @@ from pathlib import Path
 from kimodo_runtime import download, progress
 
 HOME = Path(os.environ.get('NANE_FACE_HOME') or Path.home() / '.nane/CharacterStudio/face-v4')
-GNM = 'google/gnm-v4/resolve/e79c193317f634d9d608118cd15035fe7ed69a03/v4_0/'
+GNM = 'google/gnm-v4/resolve/8d61589a34a9d2edbaf29a36bf280421f3aab632/v4_0/'
 GLR = 'google/glr-v4/resolve/e7139c988ea7c1c6f0fc481fc0a5d7198f0f217a/v4_0/tflite/glr_head_small/'
 GMR = 'google/gmr-v4/resolve/d035e2875e132e7b82924862c5e05974b041364c/v4_0/tflite/gmr_head/'
 YUNET = 'opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/'
 FILES = {
+    'gnm_body.npz': (GNM + 'gnm_body.npz', '262c7a3ff1a3b28926b3b251324a58c465eace7a8d1950c9da28f41db3556353'),
     'gnm_head.npz': (GNM + 'gnm_head.npz', '89bfb586614cf9baf7afbbe552877d6e96ea9d1877117fb8d01ebca0b0a2fc44'),
     'gnm_openxr_head.npz': (GNM + 'gnm_openxr_head.npz', '92b12b276fa9612c529ff58ff68847691ba31ec3551f498f8f7e32a5dc544229'),
     'yunet.onnx': (YUNET + 'face_detection_yunet_2023mar.onnx', '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'),
@@ -21,7 +22,7 @@ FILES = {
 }
 
 
-def install():
+def install(names=None):
     import msvcrt
     HOME.mkdir(parents=True, exist_ok=True)
     with (HOME / 'setup.lock').open('a+b') as lock:
@@ -30,6 +31,8 @@ def install():
         except OSError:
             raise RuntimeError('Face model installation is already running.')
         for name, (url, digest) in FILES.items():
+            if names is not None and name not in names:
+                continue
             download('https://huggingface.co/' + url, HOME / name, digest)
     return {}
 

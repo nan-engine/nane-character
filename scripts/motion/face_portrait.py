@@ -121,25 +121,38 @@ def skin_map(points, groups, triangles, uvs, source, skin_color):
     if source:
         image, projected = project(points, groups, source, triangles)
         data = np.column_stack((data, projected))
-    attr, used = atlas(uvs, triangles, data, 1024)
+    attr, used = atlas(uvs, triangles, data, 1536)
     x, y, z, lips, deep, sockets = attr[:, :, :6].transpose(2, 0, 1)
     ax = abs(x)
     rng = np.random.default_rng(9283)
-    noise = rng.normal(0, 1, x.shape).astype(np.float32)
+    noise = rng.standard_normal(x.shape, dtype=np.float32)
+    def grain(size):
+        return cv2.resize(rng.standard_normal((size,size), dtype=np.float32), x.shape, interpolation=cv2.INTER_CUBIC)
+    # Pigmentation at three scales, finer around the nose and cheeks.
+    pigment = .65*grain(64) + .30*grain(190) + .18*grain(530)
     def spot(cx, cy, rx, ry):
         return np.exp(-((ax-cx)/rx)**2 - ((y-cy)/ry)**2) * smooth(-15, 8, z)
-    rgb = np.broadcast_to(skin_color, (*x.shape, 3)).astype(np.float32) * 250
+    rgb = np.broadcast_to(skin_color, (*x.shape, 3)).astype(np.float32) * 246
+    rgb += pigment[:, :, None] * [3.4, 2.6, 2.4]
     rgb += spot(42, -25, 22, 22)[:, :, None] * [7, -7, -4]
     rgb += spot(30, 0, 23, 14)[:, :, None] * [-15, -22, -19]
     rgb += spot(0, -32, 12, 12)[:, :, None] * [3, -8, -5]
     rgb *= (1 - .07*spot(20, -80, 40, 30))[:, :, None]
-    rgb *= 1 - lips[:, :, None] * [.11, .33, .26]
+    lips = cv2.GaussianBlur(lips, (0,0), 1.5)
+    rgb *= 1 - lips[:, :, None] * [.085, .34, .23]
+    cheek = spot(38, -21, 30, 19)
+    freckles = np.maximum(0., grain(700)-1.45) * cheek
+    rgb -= freckles[:, :, None] * [20, 26, 21]
+    rgb += spot(69, -28, 9, 21)[:, :, None] * [6,-7,-8]
+    rgb -= spot(34, -10, 15, 4)[:, :, None] * [7, 8, 4]
+    rgb -= spot(0, -39, 14, 3)[:, :, None] * [16, 15, 12]
     # A soft eyebrow follows the underlying animated skin. Photographs supply
     # their own brows in the central part of the atlas.
     arc = (ax - 31) / 24
-    brow = (smooth(1, .72, abs(arc)) * smooth(5, 1, abs(y - 19 + 6*arc*arc + noise*.55))
-            * smooth(0, 13, z))
-    rgb *= (1 - .65*brow)[:, :, None]
+    strand = np.sin(6.3*ax - y*(2.7+1.45*arc) + .62*noise)
+    brow = (smooth(1, .68, abs(arc)) * smooth(5.4, 1, abs(y - 19 + 6*arc*arc + .36*noise))
+            * smooth(-2, 11, z))
+    rgb *= (1 - (.60 + .16*strand)*brow)[:, :, None]
     if source:
         sx, sy = attr[:, :, 6], attr[:, :, 7]
         projected = cv2.remap(image, sx, sy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[:, :, ::-1]
@@ -155,10 +168,25 @@ def skin_map(points, groups, triangles, uvs, source, skin_color):
             low = cv2.resize(cv2.GaussianBlur(cv2.resize(projected, (128, 128)), (0, 0), 3.2), x.shape)
             projected = projected.astype(np.float32) - .38*(low - mid)
             projected = np.clip(projected * np.clip((np.array(skin_color)*228)/(mid+1), .65, 1.5), 0, 255)
+        weight *= 1-.48*brow
         rgb += .88*weight[:, :, None] * (projected - rgb)
+    # Measure from the actual lid rims in UV space so the lash line closes
+    # with the eyes, also on fitted heads with asymmetric lids.
+    rim = cv2.distanceTransform((sockets < .45).astype('u1'),cv2.DIST_L2,5)
+    lash = smooth(4.8, .8, rim)*smooth(-3, 1, y)*smooth(-2, 6, z)
+    rgb *= (1 - lash*(.59 + .08*noise))[:, :, None]
+    rgb *= (1 - .20*smooth(3., .5, rim))[:, :, None]
     rgb *= (1 - .16*spot(31, 2, 18, 6))[:, :, None]
     rgb *= (1 - .9*deep - .47*sockets)[:, :, None]
-    rgb += noise[:, :, None]*2.8
+    rgb += noise[:, :, None]*1.65
+    # Produce a linear roughness map and a tangent normal from pore relief.
+    # Only high frequencies go into the normal, so UV chart borders stay smooth.
+    tzone = spot(0, -17, 17, 26) + .8*spot(0, 32, 32, 22)
+    rough = .69 - .105*tzone - .18*lips + .08*brow + .016*pigment + .009*noise
+    pore = cv2.GaussianBlur(noise, (0,0), .66)
+    height = (.54 + .35*cheek + .23*tzone)*pore + .11*grain(420)
+    height += lips*.46*np.sin(6*x+.43*y + .7*pigment)
+    ao = 1 - .45*deep - .28*sockets - .15*spot(31, 1, 20, 8) - .08*brow
     # Fill texel gutters across UV seams for bilinear filtering and mip generation.
     for _ in range(5):
         value = cv2.blur(rgb * used[:, :, None], (3, 3))
@@ -166,10 +194,27 @@ def skin_map(points, groups, triangles, uvs, source, skin_color):
         edge = ~used & (coverage > 0)
         rgb[edge] = value[edge] / coverage[edge, None]
         used |= edge
-    return rgb, attr[:, :, :3]
+    rgb[~used] = np.asarray(skin_color)*246
+    height[~used], rough[~used], ao[~used] = 0., .69, 1.
+    return rgb, attr[:, :, :3], height, rough, ao
 
 
 def eye_map(color):
+    # Source checkouts and installed Studio builds share the same iris atlas.
+    here = Path(__file__).resolve().parent
+    for base in (here.parent, here.parents[1]/'assets'):
+        file = base/'character_templates/eye_stroma.png'
+        if file.is_file():
+            image = cv2.imdecode(np.fromfile(file, np.uint8), cv2.IMREAD_UNCHANGED)
+            if image is not None and image.shape == (512,512,4):
+                mask = image[:, :, 3:].astype(np.float32)/255
+                tint = .29 + .99*np.asarray(color)
+                result = image[:, :, 2::-1]*(1+mask*(tint-1))
+                y,x = np.mgrid[-1:1:512j,-1:1:512j]
+                r = np.hypot(x,y)
+                result *= (1-.34*smooth(.30,.39,r)*smooth(.45,.39,r))[:,:,None]
+                result *= (.82+.20*smooth(.38,-.12,y))[:,:,None]
+                return result
     y, x = np.mgrid[-1:1:256j, -1:1:256j]
     r, a = np.hypot(x, y), np.arctan2(y, x)
     iris = np.asarray(color) * 160 * (1 + .14*np.sin(91*a + 5*r) + .12*np.sin(131*a + 9*r))[:, :, None]
@@ -186,29 +231,72 @@ def metadata(name, kind, **fields):
     return path.name
 
 
-def material(slot, color, rough, texture=None):
-    name = 'portrait_' + slot
+def write_maps(name, texture, detail):
     textures = {}
-    if texture is not None:
-        file = name + '.png'
-        rgb = np.clip(texture, 0, 255).astype('u1')
+    def write_map(usage, pixels):
+        key = name if usage == 'base_color' else name+'_'+usage
+        file = key + '.png'
+        if (OUT/file).exists() or (OUT/(key+'.nanetexture.json')).exists():
+            raise ValueError('Conflicting material dependency: '+key)
+        rgb = np.clip(pixels, 0, 255).astype('u1')
         code = cv2.COLOR_RGBA2BGRA if rgb.shape[2] == 4 else cv2.COLOR_RGB2BGRA
         ok, png = cv2.imencode('.png', cv2.cvtColor(rgb, code))
         if not ok:
             raise ValueError('Unable to encode portrait material')
         png.tofile(OUT / file)
-        textures['base_color'] = metadata(name, 'texture', origin='generated', source=file,
-            source_format='png', usage='base_color', color_space='srgb', decode='deferred',
+        textures[usage] = metadata(key, 'texture', origin='generated', source=file,
+            source_format='png', usage=usage, color_space='srgb' if usage=='base_color' else 'linear', decode='deferred',
             width=rgb.shape[1], height=rgb.shape[0])
-    skin = slot == 'skin'
+    if texture is not None:
+        write_map('base_color',texture)
+    if detail is not None:
+        height, roughness, ao = detail
+        dy, dx = np.gradient(height)
+        normal = np.dstack((-dx, dy, np.ones_like(dx)))
+        normal /= np.linalg.norm(normal,axis=2,keepdims=True)
+        write_map('normal',127.5*(normal+1))
+        write_map('metallic_roughness',255*np.dstack((ao,roughness,np.zeros_like(ao))))
+    return textures
+
+
+def material(slot, color, rough, texture=None, detail=None):
+    name = 'portrait_' + slot
+    textures = write_maps(name, texture, detail)
+    skin = slot in ('skin','hands')
     alpha = dict(alpha_mode='mask', alpha_cutoff=.5) if slot == 'basehair' else {}
     return metadata(name, 'material', textures=textures, double_sided=False, **alpha,
+                    occlusion_in_metallic_roughness=detail is not None,
                     pbr=dict(base_color=[*color, 1.], metallic=0., roughness=rough, ambient_occlusion=1.,
                              model='subsurface' if skin else 'standard', ior=1.38 if skin else 1.36,
                              subsurface_strength=.78 if skin else 0., subsurface_profile='skin' if skin else 'none'))
 
 
-def pack(points, delta, names, parts):
+def portrait_materials(points, groups, skin, uv, source, colors):
+    rgb, xyz, height, rough, ao = skin_map(points, groups, skin, uv, source, colors['skin'])
+    slots = dict(skin=material('skin', [1]*3, 1., rgb, (.205*height, rough, ao)),
+                 enamel=material('enamel', [.43, .38, .32], .37),
+                 gum=material('gum', [.135, .022, .019], .42),
+                 eye=material('eye', [1]*3, .255, eye_map(colors['eyes'])))
+    return slots, xyz
+
+
+def complete_legacy_skin(slots, points, groups, skin, uv, color):
+    """Upgrade a copy of the old Studio default only. Respect authored maps."""
+    if slots['skin'] != 'portrait_skin.nanematerial.json':
+        return
+    mat = document(OUT, slots['skin'], '.nanematerial.json')
+    if (mat.get('textures') != {'base_color':'portrait_skin.nanetexture.json'} or
+            mat.get('pbr', {}).get('roughness') != 178/255 or mat.get('name') != 'portrait_skin'):
+        return
+    _, _, height, rough, ao = skin_map(points, groups, skin, uv, None, color)
+    detail = [cv2.resize(a, (1024,1024), interpolation=cv2.INTER_AREA) for a in (.205*height,rough,ao)]
+    mat['textures'].update(write_maps('portrait_skin', None, detail))
+    mat['pbr']['roughness'] = 1.
+    mat['occlusion_in_metallic_roughness'] = True
+    (OUT/slots['skin']).write_text(json.dumps(mat,indent=2),encoding='utf8')
+
+
+def pack_geometry(points, parts, stem, origin):
     vertices, indices, submeshes, ids = [], [], [], []
     first = count = 0
     all_tris = np.concatenate([part[1] for part in parts])
@@ -230,23 +318,31 @@ def pack(points, delta, names, parts):
         tangent -= n * (tangent*n).sum(axis=1, keepdims=True)
         invalid = np.linalg.norm(tangent, axis=1) < 1.e-10
         tangent[invalid] = np.cross(n[invalid], np.eye(3)[np.argmin(abs(n[invalid]), axis=1)])
-        vertices.append(np.column_stack((p + ORIGIN, n, tex, unit(tangent), np.ones(len(p)))))
+        vertices.append(np.column_stack((p + origin, n, tex, unit(tangent), np.ones(len(p)))))
         indices.append(local + count)
         ids.append(src)
         submeshes.append(dict(name=slot, first_index=first, index_count=local.size,
                               material_index=len(submeshes), material=mat))
         count += len(p)
         first += local.size
-    ids = np.concatenate(ids)
     vertices = np.concatenate(vertices).astype('<f4')
-    if not np.isfinite(vertices).all() or not np.isfinite(delta).all():
+    if not np.isfinite(vertices).all():
         raise ValueError('Non-finite portrait geometry')
-    with (OUT / 'head.nanemesh').open('wb') as f:
+    with (OUT / (stem + '.nanemesh')).open('wb') as f:
         f.write(struct.pack('<8sIIQQII', b'VCRMESH', 1, 48, count, first, len(parts), 0))
         for i, part in enumerate(submeshes):
             f.write(struct.pack('<QQII', part['first_index'], part['index_count'], i, 0))
         vertices.tofile(f)
         np.concatenate(indices).astype('<u4').tofile(f)
+    return vertices, ids, submeshes, all_tris, normal
+
+
+def pack(points, delta, names, parts):
+    vertices, groups, submeshes, all_tris, normal = pack_geometry(points, parts, 'head', ORIGIN)
+    ids = np.concatenate(groups)
+    count, first = len(ids), all_tris.size
+    if not np.isfinite(delta).all():
+        raise ValueError('Non-finite portrait morphs')
     with (OUT / 'head.nanemorph').open('wb') as f:
         f.write(struct.pack('<4sIII', b'NMR1', count, len(names), 3))
         for displacement in delta:
@@ -283,12 +379,20 @@ def short_crop(points, triangles, uv, atlas_positions, color, ears, hair_materia
     if hair_material is None:
         x, y, z = atlas_positions.transpose(2, 0, 1)
         rng = np.random.default_rng(240)
-        grain = rng.normal(0, 1, x.shape)
-        strands = np.sin(2.6*x + .96*y + .55*z + 5*np.sin(x*.14 + z*.08) + grain)
-        boundary = hairline(x, y, z) + 1.3*grain + .9*strands
-        rgb = np.asarray(color) * np.maximum(0, 243 + 58*grain + 23*strands)[:, :, None]
+        grain = rng.standard_normal(x.shape, dtype=np.float32)
+        fibres = cv2.resize(rng.standard_normal((510,1152),dtype=np.float32), x.shape,
+                            interpolation=cv2.INTER_CUBIC)
+        strands = .72*fibres+.28*grain
+        boundary = hairline(x, y, z) + .58*grain + 1.22*strands
+        fade = smooth(-1.,15.,boundary)
+        rgb = np.asarray(color,dtype=np.float32)*np.maximum(0, 245 + 49*strands + 27*grain)[:, :, None]
+        rgb += (1-fade[:,:,None])*[41,30,22]
+        margin = cv2.dilate((boundary>0).astype('u1'),np.ones((15,15),'u1'))>0
+        rgb[~margin]=0
+        strands[~margin]=0
         tex = np.dstack((rgb, (boundary > 0) * 255))
-        hair_material = material('basehair', [1, 1, 1], .78, tex)
+        hair_material = material('basehair', [1, 1, 1], 1., tex,
+                                 (.14*strands, .805+.065*strands, np.ones_like(x)))
     dist = hairline(*(points.T * 1000))
     mask = (dist[triangles].max(axis=1) > -7) & (points[triangles, 1].min(axis=1) > -.09)
     mask &= ~ears[triangles].any(axis=1)
@@ -308,11 +412,12 @@ def portrait_parts(groups, tris, uvs):
     return [(tris[mask], uvs[mask]) for mask in (skin, enamel, gum, eye)]
 
 
-def previous_materials(folder):
+def previous_materials(folder, filename='head.naneasset.json'):
     # Identity coefficients move vertices, but the GNM UV layout stays fixed.
     # Retain authored PBR parameters, masks, normal maps and full-size atlases.
-    model = document(folder, 'head.naneasset.json', '.naneasset.json')
-    slots = {part['name']: part['material'] for part in model['submeshes']}
+    model = document(folder, filename, '.naneasset.json')
+    slots = {part['name']: part['material'] for part in model['submeshes']
+             if part['name'] not in ('surface','hands')}
     if set(slots) != {'skin', 'eye', 'gum', 'enamel', 'basehair'}:
         raise ValueError('Expected a Studio GNM portrait with five material slots.')
     dependencies(folder, OUT, dict(materials=slots.values()))
@@ -362,12 +467,8 @@ def create(job):
         slots = previous_materials(previous)
         atlas_positions = None
     else:
-        atlas_rgb, atlas_positions = skin_map(points, groups, skin, skin_uv,
-                                             source if job.get('photo_color', True) else None, job['skin'])
-        slots = dict(skin=material('skin', [1, 1, 1], 178/255, atlas_rgb),
-                     enamel=material('enamel', [.33, .28, .22], .54),
-                     gum=material('gum', [.135, .022, .019], .54),
-                     eye=material('eye', [1, 1, 1], .23, eye_map(job['eyes'])))
+        slots, atlas_positions = portrait_materials(points, groups, skin, skin_uv,
+                                                    source if job.get('photo_color', True) else None, job)
     # GNM includes a shoulder apron. Keep a single neck ring where Studio
     # cuts the mesh even on a wide or tilted fitted neck. Preserve the jaw.
     x, y, z = points.T

@@ -41,6 +41,17 @@ class MotionTests(unittest.TestCase):
         np.testing.assert_allclose(pos, self.p, atol=1e-6)
         np.testing.assert_allclose(q, self.q, atol=1e-6)
 
+    def test_gnm_flat_ground_contact_keeps_jump_and_travel(self):
+        job = rig()
+        job['gnm_hip_m'] = 1.04
+        for joint in (12, 18):
+            job['bones'][joint]['offset'] = [.2 if joint == 12 else -.2, -.2, 0.]
+        p = np.array([[0., .99, .3], [.1, 1.04, .6], [.2, 1.3, .9]])
+        q = np.tile([0.,0.,0.,1.], (3,30,1))
+        _, result, _ = studio.retarget(job, p.copy(), q, False)
+        np.testing.assert_allclose(result[:, 1], [1.04, 1.04, 1.3], atol=1.e-6)
+        np.testing.assert_array_equal(result[:, [0, 2]], p[:, [0, 2]])
+
     def test_legacy_rig(self):
         job = dict(bones=[dict(name=n, parent=p, offset=[0, .95, 0]) for n, p in zip(
             studio.LEGACY, [-1,0,1,1,3,4,1,6,7,0,9,10,0,12,13])])

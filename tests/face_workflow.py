@@ -13,6 +13,8 @@ import face_video
 import face_models
 import face_identity
 import face_graft
+import gnm_body
+import studio
 from face_fit import camera, unproject_delta
 from ai_edge_litert.interpreter import Interpreter
 import cv2
@@ -20,6 +22,104 @@ import numpy as np
 
 
 class FaceTests(unittest.TestCase):
+    def test_body_seeds_and_ranges(self):
+        shape = gnm_body.parameters(dict(seed=31, face_seed=65))
+        c = gnm_body.identity(shape)
+        np.testing.assert_array_equal(c, gnm_body.identity(json.loads(json.dumps(shape))))
+        other = gnm_body.identity(dict(shape, seed=32))
+        np.testing.assert_array_equal(c[161:261], other[161:261])
+        self.assertGreater(np.linalg.norm(c[61:161]-other[61:161]), 1.)
+        other = gnm_body.identity(dict(shape, face_seed=66))
+        np.testing.assert_array_equal(c[:161], other[:161])
+        self.assertGreater(np.linalg.norm(c[161:261]-other[161:261]), 1.)
+        for bad in [dict(seed=-1), dict(height=np.nan), dict(hands=1.1), dict(body_pca=[1.]*99)]:
+            with self.assertRaises(ValueError):
+                gnm_body.parameters(bad)
+
+    @unittest.skipUnless(all((face_models.HOME / f).is_file() for f in
+                         ('gnm_body.npz','gnm_head.npz','gnm_openxr_head.npz')), 'GNM Body not installed')
+    def test_body_skin_motion_and_face(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            studio.run(dict(action='body', params=dict(height=1.91, shoulders=.7, thigh=.5, seed=64)))
+            asset = face_graft.Model(Path('portrait/body.naneasset.json'))
+            self.assertEqual(asset.names[:30], studio.SOMA['names'])
+            self.assertEqual(asset.doc['gnm_body']['seed'], 64)
+            self.assertEqual(len(asset.names), 141)
+            self.assertAlmostEqual(float(asset.v[:, 1].min()), 0., places=5)
+            self.assertAlmostEqual(float(asset.v[:, 1].max()), 1.91, delta=.015)
+            np.testing.assert_allclose(asset.weights['w'].sum(1), 1., atol=1.e-6)
+            self.assertLess(asset.weights['j'].max(), 70)
+            bones = []
+            for name, record in zip(asset.names, asset.records):
+                parent, *offset = struct.unpack_from('<i3f', record, 4+len(name))
+                bones.append(dict(name=name, parent=parent, offset=offset))
+            q = np.tile([0.,0.,0.,1.], (2,30,1))
+            _, _, result = studio.retarget(dict(bones=bones,gnm_hip_m=bones[0]['offset'][1]),
+                                            np.zeros((2,3)), q, False)
+            # A raw T-pose returns to horizontal arms from the fitted A pose.
+            for idx in [11,17]:
+                x,y,_ = bones[idx+1]['offset']
+                angle = 2*np.arctan2(*result[0,idx,2:])
+                self.assertAlmostEqual(x*np.sin(angle)+y*np.cos(angle), 0., places=5)
+            data = Path('portrait/body.nanemorph').read_bytes()
+            magic,n,channels,start = struct.unpack_from('<4sIII', data)
+            self.assertEqual((magic, channels, start), (b'NMR1', 71, 70))
+            self.assertLess(n,len(asset.v))
+            morphs = np.frombuffer(data,'<f2',offset=16).reshape(channels,n,6)
+            self.assertTrue(np.isfinite(morphs).all())
+            for name in ['jaw_drop','eyes_closed_l','lookX']:
+                self.assertGreater(np.max(np.abs(morphs[asset.names.index('morph:'+name)-start,:,:3])), .001)
+
+    @unittest.skipUnless(all((face_models.HOME / f).is_file() for f in
+                         ('gnm_body.npz','gnm_head.npz','gnm_openxr_head.npz')), 'GNM Body not installed')
+    def test_saved_head_on_body_rebuild(self):
+        import face_portrait as fp
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            with np.load(face_models.verified('gnm_body.npz')) as g, np.load(face_models.verified('gnm_head.npz')) as h:
+                ids = gnm_body.head_indices(g, h)
+                np.testing.assert_array_equal(g['expression_basis'][:, ids], h['expression_basis'])
+                v, j, _, scale = gnm_body.shape(g, gnm_body.parameters({}))
+                original = v.copy()
+                ring = np.intersect1d(ids, g['triangles'][~np.isin(g['triangles'],ids).all(1)])
+                self.assertEqual(len(ring),110)
+                eyes = h['template_joint_positions'][2:4]
+                points = h['template_vertex_positions']-eyes.mean(0)
+                gnm_body.attach(v,j,ids,scale,points,eyes-eyes.mean(0),h)
+                np.testing.assert_array_equal(v[ring],original[ring])
+                face = points[:,1] > -.10
+                np.testing.assert_allclose(v[ids[face]],points[face]*scale+j[6:8].mean(0),atol=1.e-6)
+            fit = np.linspace(-.25,.25,253,dtype=np.float32)
+            with patch.object(fp,'photo',return_value=(fit,None)):
+                fp.create(dict(gnm_body.parameters({'seed':9}),source='portrait.jpg',blend=.1))
+            Path('portrait').rename('head')
+            # Simulate a portrait from the previous albedo-only Studio build.
+            material = Path('head/portrait_skin.nanematerial.json')
+            legacy = json.loads(material.read_bytes())
+            legacy['textures'] = {'base_color':'portrait_skin.nanetexture.json'}
+            legacy['pbr']['roughness'] = 178/255
+            material.write_text(json.dumps(legacy))
+            studio.run(dict(action='body',portrait=dict(link='head/head.naneasset.json')))
+            self.assertEqual(json.loads(material.read_bytes()),legacy)
+            self.assertEqual(Path('head/portrait_skin.png').read_bytes(),Path('portrait/portrait_skin.png').read_bytes())
+            Path('portrait').rename('first')
+            initial = face_graft.Model(Path('first/body.naneasset.json'))
+            self.assertEqual(initial.doc['gnm_portrait']['seed'],9)
+            studio.run(dict(action='body',previous_body='first/body.naneasset.json',
+                            material_source='first/body.naneasset.json',params=dict(height=1.94,neck=.3),
+                            portrait=dict(seed=18,blend=.35)))
+            updated = face_graft.Model(Path('portrait/body.naneasset.json'))
+            self.assertEqual(updated.names,initial.names)
+            self.assertEqual(updated.doc['gnm_portrait']['base'],fit.tolist())
+            self.assertEqual(updated.doc['gnm_portrait']['seed'],18)
+            self.assertGreater(updated.joints[6][1],initial.joints[6][1])
+            for key in ('skin','basehair','surface'):
+                texture = 'portrait_'+key+'.nanematerial.json'
+                mat = json.loads((Path('portrait')/texture).read_bytes())
+                self.assertEqual(set(mat['textures']),{'base_color','normal','metallic_roughness'})
+                for ref in mat['textures'].values():
+                    image = json.loads((Path('portrait')/ref).read_bytes())['source']
+                    self.assertEqual((Path('portrait')/image).read_bytes(),(Path('first')/image).read_bytes())
+
     def test_join_on_unequal_neck_loops(self):
         def ring(size, above):
             a = np.arange(size)*2*np.pi/size
