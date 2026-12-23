@@ -3,6 +3,8 @@
 #include <nlohmann/json.hpp>
 #include <glm/glm.hpp>
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <fstream>
 #include <stdexcept>
 
@@ -22,6 +24,85 @@ V3 xyz(const Json& j) { array(j,3); return {j.at(0).get<float>(),j.at(1).get<flo
 Json edge(Edge e) { return {e.panel,e.ring,e.corner}; }
 Edge edge(const Json& j) { array(j,3);return {id(j.at(0)),id(j.at(1)),id(j.at(2))}; }
 constexpr std::string_view digits="0123456789abcdef";
+// Store the exact settled floats without duplicating the cut. Hex float
+// bits avoid decimal drift at near-touching layers and bound the file size.
+Json drapes_json(const Garment& g) {
+    Json result=Json::array();
+    for (const auto& d:g.drapes) {
+        check(d && d->points.size()==g.sheet.points.size() && d->motion.size()<=max_skeleton_bones);
+        std::string data;
+        data.reserve(8*(12*d->motion.size()+5*d->points.size()));
+        const auto put=[&](float x) {
+            const auto bits=std::bit_cast<Id>(x);
+            for (int i=28;i>=0;i-=4) data.push_back(digits[(bits>>i)&15]);
+        };
+        for (const auto& m:d->motion) for (int c=0;c<4;++c) for (int j=0;j<3;++j) put(m[c][j]);
+        for (Id i=0;i<d->points.size();++i) if (g.sheet.points[i].weld==i) {
+            const auto& p=d->points[i];
+            put(p.position.x);put(p.position.y);put(p.position.z);put(p.gauge);put(p.loft);
+        }
+        result.push_back({{"label",d->label},{"bones",d->motion.size()},{"affine_and_points_f32",std::move(data)}});
+        if (d->time_seconds>=0) result.back()["time_seconds"]=d->time_seconds;
+        for (const auto& t:d->turns) result.back()["turns"].push_back({t.point,vec(t.outward)});
+    }
+    return result;
+}
+void load_drapes(Garment& g,const Json& values,Id bones) {
+    array(values,max_drapes);
+    Id roots=0;
+    for (Id i=0;i<g.sheet.points.size();++i) roots+=g.sheet.points[i].weld==i;
+    for (const auto& value:values) {
+        auto sample=std::make_shared<DrapeSample>();
+        sample->label=value.at("label").get<std::string>();
+        check(!sample->label.empty() && sample->label.size()<=512);
+        if (value.contains("time_seconds")) {
+            sample->time_seconds=value.at("time_seconds").get<float>();
+            check(sample->time_seconds>=0 && sample->time_seconds<=600.f);
+        }
+        if (value.contains("turns")) {
+            const auto& turns=value.at("turns");
+            array(turns,roots);
+            for (const auto& turn:turns) {
+                check(turn.is_array() && turn.size()==2);
+                const auto point=id(turn.at(0));
+                const V3 direction=xyz(turn.at(1));
+                check(point<g.sheet.points.size() && g.sheet.points[point].weld==point &&
+                      (sample->turns.empty() || sample->turns.back().point<point) &&
+                      std::abs(glm::length(direction)-1.f)<1.e-5f);
+                sample->turns.push_back({point,direction});
+            }
+        }
+        const auto n=id(value.at("bones"));
+        check(n && n<=max_skeleton_bones && n==bones);
+        const auto& data=value.at("affine_and_points_f32").get_ref<const std::string&>();
+        check(data.size()==8*(12*n+5*roots));
+        std::size_t cursor=0;
+        const auto get=[&]() {
+            Id bits=0;
+            for (int i=0;i<8;++i) {
+                const auto k=digits.find(data.at(cursor++));
+                check(k<16);
+                bits=bits*16+Id(k);
+            }
+            const auto x=std::bit_cast<float>(bits);
+            check(std::isfinite(x) && std::abs(x)<100);
+            return x;
+        };
+        sample->motion.resize(n,glm::mat4(1));
+        for (auto& m:sample->motion) for (int c=0;c<4;++c) for (int j=0;j<3;++j) m[c][j]=get();
+        sample->points.resize(g.sheet.points.size());
+        for (Id i=0;i<sample->points.size();++i) {
+            const auto root=g.sheet.points[i].weld;
+            auto& p=sample->points[i];
+            if (i!=root) {p=sample->points[root];continue;}
+            p.position={get(),get(),get()};
+            p.gauge=get();p.loft=get();
+            check(glm::length(p.position)<10 && p.gauge>0 && p.gauge<=.03701f && p.loft>=0 && p.loft<=.08001f);
+        }
+        g.drapes.push_back(std::move(sample));
+    }
+}
+
 Json material(const Fabric& f) {
     Json j{{"color",vec(f.color)},{"weave",weaves.at(f.weave)},{"thickness",f.thickness},
            {"stretch",f.stretch},{"bend",f.bend},{"density",f.density},{"repeat",f.repeat},{"roughness",f.roughness}};
@@ -212,6 +293,7 @@ Json outfit_json(const Outfit& o) {
                           {"hand_weights",g.hand_weights}});
         if (!g.sheet.loft.empty()) result.back()["loft"]=g.sheet.loft;
         if (!g.sheet.gauge.empty()) result.back()["gauge"]=g.sheet.gauge;
+        if (!g.drapes.empty()) result.back()["drapes"]=drapes_json(g);
     }
     return result;
 }
@@ -287,6 +369,7 @@ Outfit read_outfit(const Json& doc,Id bones) {
             g.sheet.faces.push_back(t);
         }
         check(std::ranges::find(used,false)==used.end());
+        if (item.contains("drapes")) load_drapes(g,item.at("drapes"),bones);
         o.push_back(std::move(g));
     }
     return o;

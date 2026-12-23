@@ -19,6 +19,8 @@ struct StudioTailoring {
     void init(tailoring::Body,Outfit);
     void clip(const AnimationClip&,float time);
     [[nodiscard]] float clip_time() const {return time_;}
+    [[nodiscard]] const AnimationClip& selected_clip() const {return clip_;}
+    bool include_motion{};
     [[nodiscard]] const std::string& clip_name() const {return clip_.name;}
     void choose(Id slot);
     void start(Pattern,const tailoring::Garment* resume=nullptr);
@@ -30,7 +32,13 @@ struct StudioTailoring {
     void paint(Id point,Id joint,Id mode,float radius,float strength,float weight);
     void reset_weights();
     void learn_weights(float factor);
+    void capture_drape(bool refine=false);
+    void remove_drape(Id index,bool with_layers=true);
+    void corrections(bool enabled) {corrected_=enabled;}
+    [[nodiscard]] bool corrected() const {return testing_ && corrected_ && !physical_ && !samples().empty();}
+    [[nodiscard]] const tailoring::Drapes& samples() const {return samples_.at(pattern.slot);}
     [[nodiscard]] const tailoring::FitReport& check();
+    [[nodiscard]] const auto& learn_report() const noexcept {return learn_report_;}
     void camera(float degrees,float pitch,float zoom);
     void focus(V3 target);
     [[nodiscard]] const tailoring::Simulation& active() const {return testing_?preview_:sim;}
@@ -53,13 +61,15 @@ struct StudioTailoring {
     [[nodiscard]] Outfit finish(Result) const;
     tailoring::Simulation sim;
     Outfit outfit;
+    tailoring::ExportOptions bake_options{};
     Pattern pattern;
     bool play{},ask_close{},dirty{};
     std::string error;
 private:
     friend struct TailoringEditorTest;
     enum class Tool {move,insert,cutout,slit,sew,unpick};
-    struct Snapshot { Pattern pattern; tailoring::Sheet sheet; tailoring::Skin manual; };
+    using Library=std::array<tailoring::Drapes,tailoring::slots.size()>;
+    struct Snapshot { Pattern pattern; tailoring::Sheet sheet; tailoring::Skin manual; Library samples; };
     struct Layout {V2 offset,lo,hi;};
     struct Face { tailoring::Triangle t; bool cloth; Id samples{},visible{}; };
     struct Pixel { float z=-1.e10f; Id face=UINT32_MAX; };
@@ -82,6 +92,9 @@ private:
     tailoring::WeightBrush painter_;
     tailoring::Skin manual_,auto_;
     std::optional<tailoring::FitReport> report_;
+    std::optional<tailoring::LearnReport> learn_report_;
+    Library samples_;
+    bool corrected_=true;
     float learn_strength_=.65f;
     AnimationClip clip_;
     float time_{};

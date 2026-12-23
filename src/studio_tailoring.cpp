@@ -42,6 +42,7 @@ void CharacterStudioShell::open_tailoring() {
             const auto model=imported_->root/key;
             auto loaded=load_cooked_model_asset(imported_->root,key);
             if (!loaded) throw std::runtime_error(loaded.error().message);
+            edit.bake_options=export_options(model);
             edit.init(fitting_body(model,loaded.value()),load_gnm_outfit(model,Id(imported_->skeleton.bones.size())));
         } else {
             edit.init(mannequin(package_),package_.tailored);
@@ -57,14 +58,17 @@ void CharacterStudioShell::apply_tailoring(Outfit outfit) {
         std::string error;
         if (!staged.create("nane_character_tailor",error)) throw std::runtime_error(error);
         const auto model=imported_->root/std::filesystem::path(std::u8string(imported_->model.begin(),imported_->model.end()));
+        const auto options=tailoring_?tailoring_->bake_options:export_options(model);
         if (const auto groom=hair::body_design(model);groom && groom->collisions) {
             // The outgoing garment can own contact vertices. Remove their
             // references before replacing its topology and fit the same
             // editable design against the actual new garment.
             hair::stage_body(model,staged.dir/"body",std::nullopt);
-            stage_gnm(staged.dir/"body/studio.naneasset.json",staged.dir/"dressed",outfit);
+            stage_gnm(staged.dir/"body/studio.naneasset.json",staged.dir/"dressed",outfit,options);
             hair::stage_body(staged.dir/"dressed/studio.naneasset.json",staged.dir/"graft",groom);
-        } else stage_gnm(model,staged.dir/"graft",outfit);
+        } else stage_gnm(model,staged.dir/"graft",outfit,options);
+        if (tailoring_ && tailoring_->include_motion)
+            include_clip(staged.dir/"graft/studio.naneasset.json",tailoring_->selected_clip());
         motion_.preview_import(*this,staged.dir/"graft/studio.naneasset.json",true);
         gnm_edit_dir_=std::move(staged);
         motion_.imported_head_dirty=true;
@@ -158,6 +162,10 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
         room.dirty=true;
     } else if (action=="fit") {
         room.fit_mode();
+    } else if (action=="capture" || action=="refine") {
+        room.capture_drape(action=="refine");
+    } else if (action=="remove_capture") {
+        room.remove_drape(index("sample"),j.value("with_layers",true));
     } else if (action=="learn") {
         room.learn_weights(j.value("strength",.65f));
         room.play=false;
@@ -184,6 +192,7 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
             if (clip==preview_clips_.end()) throw std::runtime_error("Unknown animation clip.");
             room.clip(*clip,j.value("time",room.clip_time()));
         }
+        if (j.contains("corrected")) room.corrections(j.at("corrected").get<bool>());
         room.test_pose(choose(poses,"pose",j.contains("clip")?clip_pose:room.pose_index()),j.value("blend",room.blend()),
             j.value("drape",room.draping()),j.value("heat",action=="weights" || room.painting()),bone,
             j.contains("arm_spread")?std::optional(j.at("arm_spread").get<float>()):std::nullopt);
@@ -207,6 +216,11 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
         tailoring_.reset();
         return {{"cancelled",true}};
     } else if (action=="bake" || action=="remove") {
+        room.bake_options.full_body=j.value("full_body",room.bake_options.full_body);
+        room.bake_options.pose_clips=j.value("pose_clips",room.bake_options.pose_clips);
+        room.include_motion=j.value("include_clip",room.include_motion);
+        if (room.include_motion && (!imported_ || room.clip_name().empty()))
+            throw std::runtime_error("Select an animation on a GNM body to include it.");
         using R=StudioTailoring::Result;
         auto next=room.finish(action=="bake"?R::bake:R::remove);
         const auto count=next.size();
@@ -242,6 +256,14 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
         minimum=std::min(minimum,thickness);
         maximum=std::max(maximum,thickness);
     }
+    result["full_body"]=room.bake_options.full_body;
+    result["pose_clips"]=room.bake_options.pose_clips;
+    result["corrected"]=room.corrected();
+    auto& samples=result["captures"]=Json::array();
+    const auto mix=room.corrected()?drape_mix(room.samples(),room.sim.body().rig,fit.motion()):PoseMix{};
+    for (Id i=0;i<room.samples().size();++i)
+        samples.push_back({{"label",room.samples()[i]->label},{"weight",mix[i]},
+                           {"time_seconds",room.samples()[i]->time_seconds},{"fold_turns",room.samples()[i]->turns.size()}});
     result["min_thickness_mm"]=1000*minimum;
     result["max_thickness_mm"]=1000*maximum;
     result["shell_vertices"]=fit.shell().positions.size();
@@ -265,9 +287,32 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
             result["time"]=room.clip_time();
         }
     }
+    if (const auto& learned=room.learn_report()) {
+        const auto& r=*learned;
+        const auto& w=r.weights;
+        const auto state=[](const FitReport& fit) {
+            return Json{{"depth_mm",fit.depth_mm},{"under_depth_mm",fit.under_depth_mm},
+                        {"inside",fit.vertices},{"centers_inside",fit.centres},{"shell_crossings",fit.shell_crossings},
+                        {"shell_body_crossings",fit.shell_body_faces},{"shell_support_crossings",fit.shell_support_faces}};
+        };
+        Json panels=Json::array();
+        for (Id i=0;i<r.panels.size();++i) {
+            const auto& p=r.panels[i];
+            panels.push_back({{"id",i},{"name",room.pattern.panels[i].name},{"points",p.points},{"changed",p.changed},
+                {"before_rms_mm",p.before_mm},{"after_rms_mm",p.after_mm},{"worst_mm",p.worst_mm}});
+        }
+        Json reasons=Json::object();
+        constexpr std::array keys{"single","residual","body","support","fold","strain","uncertified"};
+        for (Id i=0;i<keys.size();++i) reasons[keys[i]]=w.reasons[i];
+        result["learn_report"]={{"before",state(r.before)},{"cloth",state(r.cloth)},{"after",state(r.after)},
+            {"points",w.points},{"single",w.single},{"near_rigid",w.near_rigid},{"examples",w.examples},
+            {"expanded",w.expanded},{"changed",w.changed},{"poses",w.poses},
+            {"rejected",w.rejected},{"limited",w.limited},{"reasons",std::move(reasons)},{"panels",std::move(panels)}};
+    }
     if (j.value("check",false)) {
         const auto& report=room.check();
         result["hand_body_crossings"]=report.hand_crossings;
+        result["arm_body_crossings"]=report.arm_crossings;
         result["inside"]=report.vertices;
         result["centers_inside"]=report.centres;
         result["depth_mm"]=report.depth_mm;
@@ -282,6 +327,17 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
         result["body_crossings"]=report.body_faces;
         result["support_crossings"]=report.support_faces;
         result["shell_crossings"]=report.shell_crossings;
+        const auto& pairs=report.shell_pairs;
+        result["shell_pairs"]={{"outer_outer",pairs[0]},{"outer_lining",pairs[1]},{"outer_rim",pairs[2]},
+                               {"lining_lining",pairs[3]},{"lining_rim",pairs[4]},{"rim_rim",pairs[5]}};
+        const auto surfaces=[](const auto& faces) {
+            return Json{{"outer",faces[0]},{"lining",faces[1]},{"rim",faces[2]}};
+        };
+        result["body_by_surface"]=surfaces(report.body_by_surface);
+        result["support_by_surface"]=surfaces(report.support_by_surface);
+        const auto& peak=report.peak;
+        if (peak.ratio>0) result["peak_link"]={{"id",peak.link},{"points",{peak.a,peak.b}},{"panel",peak.panel},
+            {"rest_mm",1000*peak.rest},{"length_mm",1000*peak.length},{"strain",peak.ratio},{"seam",peak.seam}};
         result["shell_body_crossings"]=report.shell_body_faces;
         result["shell_support_crossings"]=report.shell_support_faces;
         if (j.value("surface",false)) {

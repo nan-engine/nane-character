@@ -10,7 +10,7 @@ import numpy as np
 from face_fit import FaceDetector, camera, face_crop
 from face_models import predictor, progress, verified
 import face_identity
-from face_files import child, dependencies, document
+from face_files import check_destinations, child, dependencies, document
 
 OUT = Path('portrait')
 ORIGIN = np.array([0, 1.6135, .070])
@@ -231,13 +231,19 @@ def metadata(name, kind, **fields):
     return path.name
 
 
-def write_maps(name, texture, detail):
+def write_maps(name, texture, detail, *, explicit_usage=False):
     textures = {}
+    keys = {}
+    if texture is not None:
+        keys['base_color'] = name + '_base_color' if explicit_usage else name
+    if detail is not None:
+        for usage in ('normal', 'metallic_roughness'):
+            keys[usage] = name + '_' + usage
+    check_destinations(OUT, (key + ext for key in keys.values() for ext in ('.png', '.nanetexture.json')))
+
     def write_map(usage, pixels):
-        key = name if usage == 'base_color' else name+'_'+usage
+        key = keys[usage]
         file = key + '.png'
-        if (OUT/file).exists() or (OUT/(key+'.nanetexture.json')).exists():
-            raise ValueError('Conflicting material dependency: '+key)
         rgb = np.clip(pixels, 0, 255).astype('u1')
         code = cv2.COLOR_RGBA2BGRA if rgb.shape[2] == 4 else cv2.COLOR_RGB2BGRA
         ok, png = cv2.imencode('.png', cv2.cvtColor(rgb, code))
@@ -259,9 +265,10 @@ def write_maps(name, texture, detail):
     return textures
 
 
-def material(slot, color, rough, texture=None, detail=None):
-    name = 'portrait_' + slot
-    textures = write_maps(name, texture, detail)
+def material(slot, color, rough, texture=None, detail=None, *, body=False):
+    name = ('body_' if body else 'portrait_') + slot
+    check_destinations(OUT, [name + '.nanematerial.json'])
+    textures = write_maps(name, texture, detail, explicit_usage=body)
     skin = slot in ('skin','hands')
     alpha = dict(alpha_mode='mask', alpha_cutoff=.5) if slot == 'basehair' else {}
     return metadata(name, 'material', textures=textures, double_sided=False, **alpha,

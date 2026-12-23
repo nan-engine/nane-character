@@ -355,7 +355,7 @@ glm::vec2 hair_card_paint_uv(glm::vec2 uv) noexcept {
 }
 
 void prepare_character_game_mesh(CharacterMeshBuildResult& mesh, std::vector<BakedPbrTextureSet>& textures,
-                                 CharacterDetailTier tier) {
+                                 CharacterDetailTier tier, const tailoring::Outfit& outfit) {
     const auto skin = std::ranges::find(textures, std::string("skin"), &BakedPbrTextureSet::slot_name);
     const auto hair = std::ranges::find(textures, std::string("hair"), &BakedPbrTextureSet::slot_name);
     if (skin != textures.end() && hair != textures.end() && mesh.fitted_hair.indices.empty())
@@ -384,7 +384,21 @@ void prepare_character_game_mesh(CharacterMeshBuildResult& mesh, std::vector<Bak
         std::span<const unsigned> section =
             std::span(mesh.indices).subspan(part.first_index, part.index_count);
         part.first_index = static_cast<unsigned>(out.indices.size());
-        if (part.material.model == MaterialModel::strand_hair && mesh.groom.curves.empty()) {
+        const bool has_drapes = std::ranges::any_of(outfit, [&](const auto& garment) {
+            return !garment.drapes.empty() && part.name == tailoring::names.at(garment.pattern.slot);
+        });
+        if (has_drapes && !section.empty()) {
+            // Preserve the welded shell's vertex order, including its lining
+            // and rim. Cloth morphs address these vertices by recipe index.
+            const auto [first, last] = std::ranges::minmax(section);
+            for (auto i = first; i <= last; ++i) {
+                remap[i] = static_cast<unsigned>(out.vertices.size());
+                out.vertices.push_back(mesh.vertices[i]);
+                out.skin_vertices.push_back(mesh.skin_vertices[i]);
+                out.vertex_paint_targets.push_back(mesh.vertex_paint_targets[i]);
+            }
+            append_original(section);
+        } else if (part.material.model == MaterialModel::strand_hair && mesh.groom.curves.empty()) {
             append_original(section);
         } else if (part.material.model == MaterialModel::strand_hair) {
             append_locks(out, mesh, section, tier, facial, details);

@@ -204,7 +204,7 @@ void ClothShell::directions(const Sheet& s) {
         direction_[i]=j==i?unit(direction_[i]):direction_[j];
     }
 }
-bool ClothShell::ease_folds(Sheet& s,float spacing) {
+bool ClothShell::ease_folds(Sheet& s,float spacing,float margin) {
     // At a junction the normals can span more than a hemisphere. There
     // is then no nonzero thickness that can be extruded without going
     // through a neighbouring panel. Open just the offending triangle
@@ -223,11 +223,11 @@ bool ClothShell::ease_folds(Sheet& s,float spacing) {
             for (Id corner:t) {
                 const auto n=direction_[corner];
                 const float projected=glm::dot(n,normal);
-                if (projected>=0) continue;
+                if (projected>=margin*area) continue;
                 const auto b=glm::cross(v,n),c=glm::cross(n,u),a=-b-c;
                 const float w=glm::dot(a,a)+glm::dot(b,b)+glm::dot(c,c);
                 if (w<1.e-14f) continue;
-                const float lambda=std::min((.065f*area-projected)/w,.14f*spacing/std::sqrt(w));
+                const float lambda=std::min(((margin+.065f)*area-projected)/w,.14f*spacing/std::sqrt(w));
                 x[i]+=lambda*a;x[j]+=lambda*b;x[k]+=lambda*c;
                 adjusted=true;
             }
@@ -298,6 +298,13 @@ void ClothShell::occlusion(const Sheet& s,std::span<V2> output) const {
         const float horizon=value.x/std::max(value.y,.001f);
         value.x=.36f+.64f*std::exp(-6.f*horizon);
     }
+}
+
+void ClothShell::turn(const Sheet& s,std::span<const FoldTurn> turns) {
+    if (turns.empty()) return;
+    for (const auto& t:turns) direction_.at(t.point)=t.outward;
+    for (Id i=0;i<s.points.size();++i) direction_[i]=direction_[s.points[i].weld];
+    project(s);
 }
 
 void ClothShell::update(const Sheet& s) {

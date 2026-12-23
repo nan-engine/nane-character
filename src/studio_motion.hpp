@@ -93,6 +93,16 @@ struct StudioMotion {
     bool has_clip(const CharacterStudioShell&, const std::string& name) const;
     void set_removed(CharacterStudioShell&, std::string name, bool remove);
     void sync_selection(CharacterStudioShell&);
+    bool fit_target(CharacterStudioShell&,const Json& options);
+    void transfer_panel(CharacterStudioShell&,ICharacterStudioTool&);
+    void refresh_publication(const CharacterStudioShell&);
+    Json publication=Json::object(),transfer_report=Json::object();
+    Path transfer_source,transfer_reference;
+    struct MeshChoice {std::string source,target; bool selected{};};
+    std::vector<MeshChoice> transfer_sections;
+    std::vector<std::string> target_sections;
+    Json fold_poses=Json::array();
+    bool fit_by_bones{},keep_target_weights{true},source_materials{};
     void blender_panel(CharacterStudioShell&, ICharacterStudioTool&);
     void refresh_blend(CharacterStudioShell&);
     void undo_blend(CharacterStudioShell&, ICharacterStudioTool&);

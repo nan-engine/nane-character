@@ -1,4 +1,5 @@
 #include "character_wardrobe.hpp"
+#include "tailoring_export.hpp"
 
 #include <glm/glm.hpp>
 #include <nlohmann/json.hpp>
@@ -26,6 +27,16 @@ float area(const Sheet& sheet) {
         total+=.5f*std::abs(b.x*c.y-b.y*c.x);
     }
     return total;
+}
+void strict_crossings() {
+    // Two nearly coplanar triangles, sharing a complete edge after baking.
+    const V3 a(.192864537f,.98063457f,.195063233f),b(.198462486f,.977750838f,.186128795f);
+    const V3 c(.18967852f,.982917309f,.199623913f),d(.195142224f,.980558574f,.189837247f);
+    const Surface first{a,c,b},second{b,c,d};
+    require(!crosses_face(first,second) && !crosses_face(second,first),"Mistook a shared edge for a crossing");
+    const Surface planar{V3(0),V3(1,0,0),V3(0,1,0)};
+    const Surface contact{V3(0),V3(.3f,.3f,-.01f),V3(.3f,.3f,.01f)};
+    require(crosses_face(contact,planar),"Lost a crossing across from a common corner");
 }
 void cutting(const Body& b) {
     Pattern p=draft(b,5);
@@ -267,7 +278,9 @@ void fit_weights(const Simulation& fit,const Garment& garment) {
     for (int i=0;i<4;++i) trial.step(posed);
     require(trial.learn(fit,garment.skin,0)==garment.skin,"Zero weight fit modified the garment");
     auto learned=garment;
-    learned.skin=trial.learn(fit,garment.skin,.65f);
+    WeightReport weights;
+    learned.skin=trial.learn(fit,garment.skin,.65f,&weights);
+    require(weights.changed>0 && weights.poses==4 && weights.points==garment.skin.size(),"Missing weight diagnostics");
     const auto target=trial.sheet().positions;
     require(learned.skin!=garment.skin,"No weights fitted");
     for (Id i=0;i<learned.skin.size();++i) {
@@ -305,6 +318,78 @@ void fit_weights(const Simulation& fit,const Garment& garment) {
         }
     }
     require(fit.sheet().positions==garment.sheet.positions,"Fitting weights changed the bind mesh");
+    for (const float blend:{.25f,.75f,1.f,.75f}) {
+        trial.pose(body,learned,{},4,blend,true,posed);
+        trial.step(posed);
+        save_drape(learned.drapes,body.rig,trial.sheet(),trial.motion(),"test",blend==1.f?.142f:-1.f);
+    }
+    require(learned.drapes.size()==3,"Duplicate pose not replaced");
+    const auto json=outfit_json({learned});
+    const auto replay=read_outfit(json,body.bones);
+    require(outfit_json(replay)==json,"Drape round trip changed sample bytes");
+    auto corrupt=json;
+    corrupt[0]["drapes"][0]["affine_and_points_f32"]="ff";
+    invalid([&]{(void)read_outfit(corrupt,body.bones);});
+    corrupt=json;
+    corrupt[0]["drapes"][0]["time_seconds"]=-2;
+    invalid([&]{(void)read_outfit(corrupt,body.bones);});
+    auto turned=json;
+    const auto root=learned.sheet.points.front().weld;
+    auto& turns=turned[0]["drapes"][0]["turns"];
+    turns=nlohmann::json::array({{root,{0.f,0.f,1.f}}});
+    const auto directed=read_outfit(turned,body.bones);
+    require(outfit_json(directed)==turned,"A fold direction did not survive reloading");
+    const auto& adjusted=directed.front();
+    trial.pose(body,adjusted,{},4,.25f,false,posed,{},0,true);
+    const auto fibre=trial.shell().positions[root]-trial.sheet().positions[root];
+    const auto& point=adjusted.drapes.front()->points[root];
+    require(glm::length(fibre-V3(0,0,point.gauge+point.loft))<1.e-5f,
+            "Turning a fibre changed its thickness or missed the welded corner");
+    turns[0][1]={0,0,0};
+    invalid([&]{(void)read_outfit(turned,body.bones);});
+    turns[0]={UINT32_MAX,{0,1,0}};
+    invalid([&]{(void)read_outfit(turned,body.bones);});
+    turns=nlohmann::json::array({{root,{0,1,0}},{root,{0,1,0}}});
+    invalid([&]{(void)read_outfit(turned,body.bones);});
+    trial.pose(body,learned,{},4,.5f,false,posed);
+    const auto mix=drape_mix(learned.drapes,body.rig,trial.motion());
+    require(std::abs(mix[0]-.5f)<1.e-4f && std::abs(mix[1]-.5f)<1.e-4f &&
+            mix[2]<1.e-4f,"Drape interpolation missed adjacent poses");
+    trial.pose(body,learned,{},0,1,false,posed,{},0,true);
+    for (Id i=0;i<learned.sheet.positions.size();++i)
+        require(glm::length(trial.sheet().positions[i]-learned.sheet.positions[i])<1.e-6f,
+                "Correctives changed the bind drape");
+    invalid([&]{save_drape(learned.drapes,body.rig,trial.sheet(),trial.motion(),"bind");});
+    const auto geometry=mesh(learned,body.height);
+    CharacterMeshBuildResult cooked;
+    cooked.vertices=geometry.vertices;
+    cooked.indices=geometry.indices;
+    cooked.skeleton=body.rig;
+    cooked.skin_vertices=geometry.skin_vertices;
+    cooked.submeshes.push_back({names.at(learned.pattern.slot),CharacterPaintTarget::outfit_primary,0,
+                                Id(cooked.indices.size()),0});
+    std::vector<std::uint8_t> payload;
+    DrapeBake bake;
+    bake.prepare(cooked,payload,{learned});
+    require(payload.size()==16+12*6*geometry.vertices.size() && cooked.skeleton.bones.size()==body.bones+6,
+            "Missing baked shape channels");
+    auto clips=bake.tests();
+    require(clips.size()==3,"Wrong number of test clips");
+    bake.drive(clips.back());
+    const auto& sampled=clips.back().tracks.back().translations;
+    require(std::ranges::any_of(sampled,[](const auto& key){return key.time==.142f;}),
+            "Missing off-grid key at exact capture time");
+    for (std::size_t k=1;k<sampled.size();++k)
+        require(sampled[k-1].time<sampled[k].time,"Duplicate or unordered clip keys");
+    for (float t:{0.f,.5f,1.f,1.5f,2.f}) {
+        SkeletonPose sample;
+        sample_animation_clip(cooked.skeleton,clips.back(),t,false,sample);
+        compute_skinning_matrices(cooked.skeleton,sample);
+        const auto v=[&](Id index){return sample.skin_matrices[body.bones+index][3].x;};
+        if (t==1) require(std::abs(v(4)-1)<1.e-4f && v(4)==v(5),"Exported morph pair not driven together");
+        else if (t==0 || t==2) require(v(0)+v(2)+v(4)<1.e-4f,"Morph changed the rest pose");
+        else require(std::abs(v(0)-.5f)<1.e-3f && std::abs(v(2)-.5f)<1.e-3f,"Baked clip lost an intermediate shape");
+    }
     std::cout<<"Weight fitting, welds, shell contacts and seat in other poses OK"<<std::endl;
 }
 void fit(Simulation& sim,const Collider& collider,Id style) {
@@ -390,7 +475,14 @@ void fit(Simulation& sim,const Collider& collider,Id style) {
     }
 }
 }
-int main() try {
+namespace nane::tailoring {void check_playback(const char*,const char*,int);}
+int main(int argc,char** argv) try {
+    if (argc==5 && std::string_view(argv[1])=="--playback") {
+        check_playback(argv[2],argv[3],std::stoi(argv[4]));
+        return 0;
+    }
+    require(argc==1,"Expected --playback <editable> <export> <intervals per second>.");
+    strict_crossings();
     check_tailoring_editor();
     auto pkg=make_default_character_package("fit","Fit");
     Simulation sim;

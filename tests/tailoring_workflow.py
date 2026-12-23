@@ -111,6 +111,17 @@ def poses(exe, root, model, gnm):
     assert math.dist(raw["position"], fit["position"]) > .15
     assert physical["steps"] == 100 and physical["drape"] and physical["depth_mm"] < 2
     assert learned["manual_weights"]
+    stats = learned["learn_report"]
+    assert stats["changed"] == sum(p["changed"] for p in stats["panels"]) > 0
+    assert stats["points"] == sum(p["points"] for p in stats["panels"])
+    assert stats["poses"] >= 4 and stats["rejected"] <= sum(stats["reasons"].values())
+    for phase, sample in (("before", raw), ("cloth", physical), ("after", learned)):
+        for key, value in stats[phase].items():
+            assert sample[key] == value, (phase, key, sample[key], value)
+        assert sum(sample["shell_pairs"].values()) == sample["shell_crossings"]
+        assert sum(sample["body_by_surface"].values()) == sample["shell_body_crossings"]
+        link = sample["peak_link"]
+        assert math.isclose(link["length_mm"]/link["rest_mm"]-1, sample["max_strain"], abs_tol=1.e-5)
     compare_skin(raw, learned)
     compare_skin(squat_raw, alternate)
     assert math.isclose(painted["influence"], .28, abs_tol=1.e-5)
@@ -185,11 +196,19 @@ def material_response(exe, root, model):
 
 
 def volume(exe, root, model, game):
-    garment, winter, lifted, _, _ = run(
+    garment, winter, lifted, captured, _, _ = run(
         exe, root, model, tailor("open", slot=2),
         tailor("fabric", fabric="Quilted", ease=-.085, steps=140, point=0, check=True),
-        tailor("pose", pose="Arms up", drape=True, steps=120, check=True, thickness_map=True),
-        tailor("bake"), ("save_character", {}))
+        tailor("pose", pose="Arms up", drape=True, steps=120, check=True, thickness_map=True, surface=True),
+        tailor("capture", check=True, surface=True),
+        tailor("bake", full_body=True, pose_clips=True), ("save_character", {}))
+    assert captured["corrected"] and not captured["drape"] and captured["steps"] == 0
+    assert captured["captures"][0]["weight"] == 1
+    for face in ("surface", "exterior"):
+        assert max(math.dist(a, b) for a,b in zip(lifted[face], captured[face])) < .00001
+    document = json.loads(game.read_bytes())
+    assert (game.parent/document["morphs"]).is_file()
+    assert document["animations"]
     assert garment["points"] == winter["points"]
     assert [p["rings"] for p in garment["pattern"]["panels"]] == [p["rings"] for p in winter["pattern"]["panels"]]
     assert all(p["fabric"]["lining"] > 0 for p in winter["pattern"]["panels"])
@@ -200,13 +219,16 @@ def volume(exe, root, model, game):
     assert lifted["depth_mm"] < 2, lifted["depth_mm"]
     sections = json.loads(game.read_bytes())["submeshes"]
     assert next(m["index_count"] for m in sections if m["name"] == "cloth_outer") == 3*winter["shell_triangles"]
-    reopened, bent, base, _, learned, other = run(
+    reopened, replay, bent, base, _, learned, other = run(
         exe, root, model, tailor("open",slot=2,point=0),
-        tailor("pose",pose="Sitting",drape=False,check=True),
+        tailor("pose",pose="Arms up",drape=False,corrected=True,surface=True,check=True),
+        tailor("pose",pose="Sitting",drape=False,corrected=False,check=True),
         tailor("pose",pose="Arms up",drape=False,check=True),
         tailor("pose",pose="Arms up",drape=True,steps=120,check=True),
         tailor("learn",strength=.65,check=True),
         tailor("pose",pose="Sitting",drape=False,check=True))
+    assert replay["surface"] == captured["surface"] and replay["exterior"] == captured["exterior"]
+    assert len(reopened["captures"]) == 1
     compare_skin(base, learned)
     compare_skin(bent, other)
     for item in ("position","pattern","weights","max_fill_mm","min_fill_mm","min_textile_mm",

@@ -372,6 +372,79 @@ void Simulation::find_gaps(const Pattern& pattern,std::span<const V3> guides) {
         }
     }
 }
+// Retain the original side of a fold after a pose jump. A test based
+// only on crossed edges cannot distinguish the two possible directions
+// once a layer has passed entirely through the opposite layer.
+void Simulation::closing_folds(std::span<const V3> rest,std::span<const V3> facing) {
+    rest_positions_.assign(rest.begin(),rest.end());
+    rest_normals_.assign(facing.begin(),facing.end());
+    const auto initial=sheet_.positions;
+    if (!separate_folds()) {
+        sheet_.positions=initial;
+        rest_positions_.clear();
+        rest_normals_.clear();
+        return;
+    }
+    for (int pass=0;pass<12;++pass) {
+        limit_stretch(2,.01f);
+        separate_folds();
+    }
+    for (Id i=0;i<initial.size();++i) follow_[i]+=sheet_.positions[i]-initial[i];
+}
+bool Simulation::separate_folds() {
+    if (rest_positions_.empty()) return false;
+    bool inverted=false;
+    auto& p=sheet_.positions;
+    const float cell=(steps_==0?4.5f:2.1f)*spacing_,range=1.85f*spacing_;
+    const auto hash=[&](glm::ivec3 pos) {
+        return (Id(pos.x)*73856093U ^ Id(pos.y)*19349663U ^ Id(pos.z)*83492791U)%Id(cells_.size());
+    };
+    std::fill(cells_.begin(),cells_.end(),-1);
+    std::fill(sum_.begin(),sum_.end(),V3(0));
+    std::fill(counts_.begin(),counts_.end(),0U);
+    for (Id i=0;i<p.size();++i) {
+        if (sheet_.points[i].weld!=i) continue;
+        const auto c=glm::ivec3(glm::floor(p[i]/cell));
+        for (int x=-1;x<=1;++x) for (int y=-1;y<=1;++y) for (int z=-1;z<=1;++z) {
+            const auto key=c+glm::ivec3(x,y,z);
+            for (int k=cells_[hash(key)];k>=0;k=next_[k]) {
+                const auto j=Id(k);
+                const auto delta=p[j]-p[i];
+                if (sq(delta)>=cell*cell || glm::dot(outward_[i],outward_[j])>-.3f) continue;
+                const auto before=rest_positions_[j]-rest_positions_[i];
+                if (sq(before)<16*spacing_*spacing_ ||
+                    glm::dot(before,rest_normals_[i]-rest_normals_[j])<spacing_*3 ||
+                    glm::ivec3(glm::floor(p[j]/cell))!=key) continue;
+                const auto axis=unit(outward_[i]-outward_[j]);
+                const float d=glm::dot(delta,axis);
+                const float tangent=sq(delta-d*axis);
+                if (tangent>=range*range) continue;
+                const float space=std::min(.60f*spacing_,.57f*(clearance_[i]+clearance_[j]))*
+                    (1.f-tangent/(range*range));
+                if (d>=space) continue;
+                inverted|=d<-.65f*spacing_;
+                const float a=tethers_[i].limit>0?mass_inv_[i]:0.f;
+                const float b=tethers_[j].limit>0?mass_inv_[j]:0.f;
+                if (a+b<=0) continue;
+                const auto shift=axis*(std::min(.85f*spacing_,.95f*(space-d))/(a+b));
+                sum_[i]-=a*shift;
+                sum_[j]+=b*shift;
+                ++counts_[i];
+                ++counts_[j];
+            }
+        }
+        const auto key=hash(c);
+        next_[i]=cells_[key];
+        cells_[key]=int(i);
+    }
+    for (Id i=0;i<p.size();++i) {
+        if (counts_[i]) p[i]+=sum_[i]/float(counts_[i]);
+        p[i]=p[sheet_.points[i].weld];
+    }
+    std::fill(counts_.begin(),counts_.end(),0U);
+    for (const auto& point:sheet_.points) ++counts_[point.weld];
+    return inverted;
+}
 void Simulation::order_surfaces() {
     if (!drag_.empty() || gaps_.empty()) return;
     auto& x=sheet_.positions;

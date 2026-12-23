@@ -83,7 +83,51 @@ std::string write_material(const fs::path& dir,const BakedPbrTextureSet& maps) {
 }
 } // namespace
 
-void stage_gnm(const fs::path& model,const fs::path& folder,const Outfit& outfit) {
+void include_clip(const fs::path& staged,const AnimationClip& input) {
+    if (input.name.empty() || input.tracks.empty() || !(input.duration_seconds>0 && input.duration_seconds<=600.f))
+        throw std::runtime_error("Select a body animation before including it.");
+    auto doc=read_file(staged);
+    auto& clips=doc["animations"];
+    if (clips.is_null()) clips=Json::array();
+    auto clip=input;
+    const bool preview=clip.name.starts_with("Preview / ");
+    if (preview) clip.name.erase(0,10);
+    if (clip.name.starts_with("Saved / ")) clip.name="Tailor / "+clip.name.substr(8);
+    else if ((preview || clip.name.starts_with("Game / ")) && !clip.name.starts_with("Tailor / "))
+        clip.name="Tailor / "+clip.name;
+    auto it=std::ranges::find_if(clips,[&](const auto& entry) {return entry.value("name","")==clip.name;});
+    // Never overwrite an imported animation or one of its dependencies.
+    // Only the private uncorrected clip is retained across future fits.
+    if (it!=clips.end() && !it->value("tailor_take",false))
+        throw std::runtime_error("A clip named '"+clip.name+"' already belongs to this model.");
+    if (it==clips.end() && clips.size()>=256) throw std::runtime_error("Too many clips in this character.");
+    const auto index=std::size_t(std::distance(clips.begin(),it));
+    const auto ref="tailor_take_"+std::to_string(index)+".naneanim";
+    const auto file=staged.parent_path()/ref;
+    if (fs::exists(file) && (it==clips.end() || it->value("path","")!=ref))
+        throw std::runtime_error("The clip output path is already in use.");
+    std::string error;
+    if (!write_cooked_anim_file(file,clip,error)) throw std::runtime_error(error);
+    Json metadata={{"name",clip.name},{"duration_seconds",clip.duration_seconds},{"path",ref},{"tailor_take",true}};
+    if (it==clips.end()) clips.push_back(std::move(metadata));
+    else *it=std::move(metadata);
+    json_file(staged,doc);
+}
+
+void retain_clips(const fs::path& source,const fs::path& staged) {
+    // A face or body regeneration starts from a new document, while a
+    // wardrobe refit already snapshots the original animation files.
+    if (!read_file(source).contains("animations")) return;
+    auto model=load_cooked_model_asset(source.parent_path(),source.filename());
+    if (!model) throw std::runtime_error(model.error().message);
+    for (const auto& clip:model->animations) include_clip(staged,clip);
+}
+
+ExportOptions export_options(const fs::path& model) {
+    const auto j=read_file(model).value("studio_cloth_export",Json::object());
+    return {j.value("full_body",false),j.value("pose_clips",false)};
+}
+void stage_gnm(const fs::path& model,const fs::path& folder,const Outfit& outfit,ExportOptions options) {
     auto doc=read_file(model);
     if (!doc.contains("gnm_body") || !doc.contains("morphs") || doc.value("generate_lods",true))
         throw std::runtime_error("Tailoring requires a Studio GNM Body.");
@@ -116,7 +160,7 @@ void stage_gnm(const fs::path& model,const fs::path& folder,const Outfit& outfit
     while (parts.size()>sections.size()) parts.erase(parts.size()-1);
     while (materials.size()>sections.size()) materials.erase(materials.size()-1);
     Json saved=outfit_json(outfit);
-    if (!outfit.empty()) {
+    if (!outfit.empty() && !options.full_body) {
         std::vector<V3> positions;
         positions.reserve(count);
         for (const auto& v:m.vertices) positions.emplace_back(v.position[0],v.position[1],v.position[2]);
@@ -163,8 +207,10 @@ void stage_gnm(const fs::path& model,const fs::path& folder,const Outfit& outfit
     doc["geometry"]["vertex_count"]=m.vertices.size();
     doc["geometry"]["index_count"]=m.indices.size();
     doc.erase("studio_tailoring");
+    doc.erase("studio_cloth_export");
     if (!outfit.empty()) {
         doc["studio_tailoring"]="tailoring.json";
+        doc["studio_cloth_export"]={{"full_body",options.full_body},{"pose_clips",options.pose_clips}};
         json_file(folder/"tailoring.json",saved);
     }
     json_file(folder/"studio.naneasset.json",doc);

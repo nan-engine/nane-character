@@ -460,6 +460,30 @@ Closest Collider::nearest(const Body& b,V3 p) const {
     query(b,p,0,best);
     return best;
 }
+// A folded body can have several nearby faces, including articular
+// surfaces that overlap. Query each side of the gap independently.
+Closest Collider::facing(const Body& b,V3 p,V3 normal,float reach) const {
+    Closest best{reach*reach};
+    const auto visit=[&](auto&& self,Id id)->void {
+        const auto& node=nodes_[id];
+        if (box_distance(p,node.lo,node.hi)>=best.distance2) return;
+        if (node.right) {self(self,id+1);self(self,node.right);return;}
+        for (Id k=node.first;k<node.first+node.count;++k) {
+            const Id face=order_[k];
+            const auto [i,j,l]=b.faces[face];
+            const auto &a=b.vertices[i],&c=b.vertices[j],&d=b.vertices[l];
+            if (glm::dot(normal,a.normal+c.normal+d.normal)<.8f) continue;
+            const auto w=barycentric(p,a.p,c.p,d.p);
+            const auto q=a.p*w.x+c.p*w.y+d.p*w.z;
+            const auto dist=sq(q-p);
+            if (dist>=best.distance2) continue;
+            const auto axis=unit(a.normal*w.x+c.normal*w.y+d.normal*w.z);
+            if (glm::dot(axis,normal)>.38f) best={dist,face,q,axis,w};
+        }
+    };
+    if (!b.faces.empty()) visit(visit,0);
+    return best;
+}
 void Simulation::set_body(Body b) {
     if (!b.bones || b.bones>max_skeleton_bones) throw std::runtime_error("Invalid fitting skeleton size.");
     body_=std::move(b);
@@ -567,6 +591,8 @@ void Simulation::initialise(const Pattern& p,Sheet sheet,bool resume) {
     contacts_.assign(n,{});
     outer_contacts_.assign(n,{});
     follow_.clear();
+    rest_positions_.clear();
+    rest_normals_.clear();
     next_.resize(n);
     cells_.resize(2*n+1);
     std::map<std::pair<Id,Id>,Triangle> opposites;
@@ -626,8 +652,9 @@ void Simulation::initialise(const Pattern& p,Sheet sheet,bool resume) {
                 yarn.y*=1.f+f.length_ease;
                 const float across=yarn.x*yarn.x/glm::dot(yarn,yarn);
                 const float stretch=glm::mix(f.stretch,f.weft<0?f.stretch:f.weft,across);
-                links_.push_back({u,v,glm::length(yarn),
-                    .002f+stretch*stretch*1.7f,0,unit(guides[u]-guides[v],V3(0))});
+                const float compliance=.002f+stretch*stretch*1.7f;
+                links_.push_back({u,v,glm::length(yarn),compliance,0,
+                    unit(guides[u]-guides[v],V3(0)),.74f*std::sqrt(compliance)});
             }
             if (first) continue;
             auto [a,b,c]=it->second;
@@ -788,6 +815,19 @@ void Simulation::collide(bool refresh,bool local) {
             if (c.margin>0 && sq(x-c.point)<c.margin*c.margin) continue;
             const auto q=collider_.nearest(body_,x);
             const auto d=glm::dot(x-q.p,q.n);
+            if (!rest_positions_.empty() && d<.017f && q.distance2<.0016f &&
+                glm::dot(q.n,outward_[i])<-.48f && tethers_[i].limit>0) {
+                // Hold a fold close to its own side of a closing gap. A
+                // neighbour layer still needs room to pass over its lining.
+                const auto own=collider_.facing(body_,x,outward_[i],.048f);
+                if (glm::dot(own.n,q.n)<-.48f) {
+                    const auto axis=unit(own.n-q.n);
+                    const float gap=glm::dot(q.p-own.p,axis);
+                    const float budget=std::min(.24f*gap,clearance_[i]+.003f);
+                    const float inward=glm::dot(x-own.p,axis)-budget;
+                    if (inward>0 && gap>.004f) x-=axis*std::min(inward,.4f*spacing_);
+                }
+            }
             if (d>clearance_[i]+.014f) c={x,{},std::sqrt(q.distance2)-clearance_[i]-.008f};
             else c={q.p,q.n,0};
         }
@@ -947,6 +987,58 @@ void Simulation::buckle() {
         b.curvature=glm::mix(b.curvature,target,rate);
     }
 }
+void Simulation::limit_stretch(int iterations,float slack,bool slide) {
+    // The last contact pass can push two adjacent points onto opposite
+    // slopes of a closing crease. Slide the most overstretched links along
+    // those slopes, accepting only short moves that shorten the link.
+    if (slide && rest_positions_.empty()) return;
+    const auto slide_by=[&](V3 from,V3 amount) {
+        const float range=.29f*spacing_;
+        if (sq(amount)>range*range) amount=unit(amount)*range;
+        if (sq(amount)<1.e-12f) return from;
+        auto next=from+amount;
+        const auto project=[&](const Body& b,const Collider& c) {
+            const auto q=c.nearest(b,next);
+            const auto d=glm::dot(next-q.p,q.n);
+            if (d<.0012f && q.distance2<.0004f) next+=q.n*(.0012f-d);
+        };
+        if (!support_.faces.empty()) project(support_,support_collider_);
+        project(body_,collider_);
+        return sq(next-from)<=range*range*1.1f && glm::dot(next-from,amount)>0?next:from;
+    };
+    auto& pos=sheet_.positions;
+    for (int sweep=0;sweep<iterations;++sweep) {
+        const float progress=float(sweep)/float(iterations);
+        const float tolerance=slack>0?slack+.22f*glm::smoothstep(.26f,1.f,progress)+
+            .16f*glm::smoothstep(.82f,1.f,progress):0.f;
+        bool adjusted=false;
+        for (std::size_t j=0;j<links_.size();++j) {
+            const auto& link=links_[(sweep%2) ? links_.size()-1-j : j];
+            const auto a=sheet_.points[link.a].weld,b=sheet_.points[link.b].weld;
+            const auto d=pos[a]-pos[b];
+            const auto limit=link.rest*(1.018f+tolerance+link.allowance);
+            if (sq(d)<=limit*limit) continue;
+            const auto wa=tethers_[a].limit>0?mass_inv_[a]:0.f;
+            const auto wb=tethers_[b].limit>0?mass_inv_[b]:0.f;
+            if (wa+wb<=0) continue;
+            const auto correction=d*((slack>0?1.f:.78f)*(1-limit/glm::length(d))/(wa+wb));
+            if (slide) {
+                const auto p=slide_by(pos[a],-wa*correction);
+                const auto q=slide_by(pos[b],wb*correction);
+                if (sq(p-q)>=sq(d)) continue;
+                pos[a]=p;
+                pos[b]=q;
+            } else {
+                pos[a]-=wa*correction;
+                pos[b]+=wb*correction;
+            }
+            adjusted=true;
+        }
+        if (!adjusted) break;
+    }
+    for (Id i=0;i<pos.size();++i) pos[i]=pos[sheet_.points[i].weld];
+}
+
 void Simulation::unfold() {
     auto& x=sheet_.positions;
     for (const auto& patch:patches_) {
@@ -1127,27 +1219,12 @@ void Simulation::step(const Pattern& p) {
             if (d>slack) pos[i]+=delta*((d-slack)*glm::mix(.53f,hold,anchor)/d);
         }
         if (pass==15) {
-            // Resolving bends and pins can re-stretch a stiff yarn. Limit
-            // residual extension before the final contact projection.
-            for (int sweep=0;sweep<3;++sweep) {
-                for (std::size_t j=0;j<links_.size();++j) {
-                    const auto& link=links_[(sweep%2) ? links_.size()-1-j : j];
-                    const auto a=sheet_.points[link.a].weld,b=sheet_.points[link.b].weld;
-                    const auto d=pos[a]-pos[b];
-                    const auto limit=link.rest*(1.018f+.74f*std::sqrt(link.compliance));
-                    if (sq(d)<=limit*limit) continue;
-                    const auto wa=tethers_[a].limit>0?mass_inv_[a]:0.f;
-                    const auto wb=tethers_[b].limit>0?mass_inv_[b]:0.f;
-                    if (wa+wb<=0) continue;
-                    const auto correction=d*(.78f*(1-limit/glm::length(d))/(wa+wb));
-                    pos[a]-=wa*correction;
-                    pos[b]+=wb*correction;
-                }
-            }
-            for (Id i=0;i<pos.size();++i) pos[i]=pos[sheet_.points[i].weld];
+            if (!follow_.empty()) close_seams();
+            limit_stretch(3,0.f);
         }
         if (self_contact && pass==5) separate();
         close_seams();
+        if (self_contact && pass%4==3) separate_folds();
         if (!support_.faces.empty()) support_contact(pass==0 || (pass==15 && steps_<8));
         collide(pass==0);
         if (pass==11 && !follow_.empty()) contact_faces();
@@ -1189,6 +1266,22 @@ void Simulation::step(const Pattern& p) {
         };
         fit_gap();
         order_surfaces();
+        if (!follow_.empty()) {
+            // Resolve residual extension on the welded graph after the last
+            // body projection. A highly stretched row transfers tension to
+            // its neighbours, so alternate the sweep direction.
+            limit_stretch(64,.015f);
+            separate_folds();
+            if (!support_.faces.empty()) support_contact(true);
+            collide(true);
+            contact_faces();
+            resolve_creases();
+            close_seams();
+            separate_folds();
+            order_surfaces();
+            fit_gap();
+        }
+        limit_stretch(15,.14f,true);
         clear_edges();
         for (int it=0;it<5;++it) {
             if (!contact_.resolve(sheet_,clearance_,spacing_,shell_,it==0)) break;
@@ -1235,7 +1328,8 @@ void Simulation::preserve_contacts(bool exterior_clear) {
     separated_=false;
     std::fill(blocked_.begin(),blocked_.end(),std::uint8_t{});
     auto& x=sheet_.positions;
-    for (int pass=0;pass<=4;++pass) {
+    constexpr int max_retries=10;
+    for (int pass=0;pass<=max_retries;++pass) {
         bool conflict=(pass || !contact_.shell_clear()) &&
             contact_.resolve(sheet_,clearance_,spacing_,shell_,true,ClothContact::Phase::check);
         if (conflict) {
@@ -1254,7 +1348,7 @@ void Simulation::preserve_contacts(bool exterior_clear) {
             for (Id k:t) blocked_[sheet_.points[shell_.source[k]].weld]=1;
         }
         if (!conflict) {separated_=true;break;}
-        if (pass==4) break;
+        if (pass==max_retries) break;
 
         if (pass) for (auto t:sheet_.faces) {
             for (Id& k:t) k=sheet_.points[k].weld;
@@ -1270,6 +1364,35 @@ void Simulation::preserve_contacts(bool exterior_clear) {
         shell_.update(sheet_);
     }
     if (std::ranges::any_of(blocked_,[](auto b){return b!=0;})) measure_strain();
+}
+
+// Build an extra key between two saved drapes without replaying their
+// dynamics. Linear blending transports the lining well, but the thickness
+// vector can rotate into the next fold. Reconstruct it in the current frame.
+void Simulation::refold(float margin,bool project_only) {
+    if (motion_.empty() || !follow_.empty()) throw std::runtime_error("Select a baked pose first.");
+    shell_.update(sheet_);
+    contact_.build(sheet_,shell_);
+    for (Id it=0;!project_only && it<6;++it) {
+        if (!contact_.resolve(sheet_,clearance_,spacing_,shell_,it==0)) break;
+        if (!support_.faces.empty()) support_contact(true);
+        collide(true,true);
+        contact_faces(true);
+        resolve_creases(true);
+        close_seams();
+    }
+    if (!project_only) clear_edges();
+    measure_strain();
+    if (!project_only) shell_.settle(sheet_,strain_);
+    for (Id it=0;it<3 && shell_.ease_folds(sheet_,spacing_,margin);++it) {
+        if (!project_only) clear_edges();
+        measure_strain();
+        shell_.update(sheet_);
+    }
+    (void)shell_.confine(sheet_,body_,collider_);
+    (void)shell_.confine(sheet_,support_,support_collider_);
+    for (Id pass=0;pass<12;++pass)
+        if (!contact_.resolve(sheet_,clearance_,spacing_,shell_,pass==0,ClothContact::Phase::thickness)) break;
 }
 
 void Simulation::measure_strain() {
@@ -1298,7 +1421,12 @@ bool crosses_face(const Surface& a,const Surface& b) {
                 const auto p=glm::mix(x,y,t)-b[0];
                 const float s=glm::dot(glm::cross(p,v),n),r=glm::dot(glm::cross(u,p),n);
                 const auto area=glm::dot(n,n);
-                if (s>eps*area && r>eps*area && s+r<(1-eps)*area) return true;
+                if (s>eps*area && r>eps*area && s+r<(1-eps)*area) {
+                    // A segment with an endpoint on this triangle already
+                    // meets its plane there. Float cancellation on a shared
+                    // edge of an almost coplanar fold can move t inside.
+                    if (std::ranges::find(b,x)==b.end() && std::ranges::find(b,y)==b.end()) return true;
+                }
             }
         }
         x=y;
@@ -1312,7 +1440,7 @@ void check_folds(const Sheet& sheet,const ClothShell& shell,FitReport& report) {
     struct Entry { V3 low,high; Id face; };
     std::vector<Entry> boxes;
     boxes.reserve(shell.faces.size());
-    const auto lining=[count=sheet.faces.size()](Id i){return i>=count && i<2*count;};
+    const auto surface=[count=sheet.faces.size()](Id i){return i<count ? 0u : (i<2*count ? 1u : 2u);};
     const auto coords=[&](Id i) {
         const auto [a,b,c]=shell.faces[i];
         return Surface{shell.positions[a],shell.positions[b],shell.positions[c]};
@@ -1331,10 +1459,12 @@ void check_folds(const Sheet& sheet,const ClothShell& shell,FitReport& report) {
             const auto x=coords(a.face),y=coords(b.face);
             if (!crosses_face(x,y) && !crosses_face(y,x)) continue;
             ++report.shell_crossings;
-            if (lining(a.face) && lining(b.face)) ++report.crossings;
+            const auto [first,last]=std::minmax({surface(a.face),surface(b.face)});
+            ++report.shell_pairs[(first==0?0:first==1?2:3)+last];
             for (auto f:{a.face,b.face}) for (Id k:shell.faces[f]) marked[shell.source[k]]=true;
         }
     }
+    report.crossings=report.shell_pairs[3];
     for (Id i=0;i<marked.size();++i) if (marked[i]) report.folds.push_back(i);
 }
 } // namespace
@@ -1465,7 +1595,26 @@ void Simulation::clear_edges() {
 FitReport Simulation::inspect() const {
     FitReport report;
     check_folds(sheet_,shell_,report);
-    if (!motion_.empty()) report.hand_crossings=collider_.hand_crossings(body_);
+    auto& peak=report.peak;
+    for (Id k=0;k<links_.size();++k) {
+        const auto& e=links_[k];
+        const float length=glm::length(sheet_.positions[e.a]-sheet_.positions[e.b]);
+        const float ratio=length/e.rest-1.f;
+        if (ratio>peak.ratio) peak={k,e.a,e.b,sheet_.points[e.a].panel,e.rest,length,ratio,false};
+    }
+    if (peak.ratio>0) {
+        const auto edge=[&](Id a,Id b) {
+            return std::minmax({sheet_.points[a].weld,sheet_.points[b].weld});
+        };
+        peak.seam=std::ranges::any_of(links_,[&](const Link& e) {
+            return edge(peak.a,peak.b)==edge(e.a,e.b) && std::minmax(peak.a,peak.b)!=std::minmax(e.a,e.b);
+        });
+    }
+    if (!motion_.empty()) {
+        const auto contacts=collider_.arm_contacts(body_);
+        report.hand_crossings=contacts.hand;
+        report.arm_crossings=contacts.arm;
+    }
     const auto& x=sheet_.positions;
     const auto depth=[&](V3 p) {
         const auto q=collider_.nearest(body_,p);
@@ -1497,14 +1646,17 @@ FitReport Simulation::inspect() const {
     // and closed borders at their actual compressed, baked thickness.
     report.shell_body_faces=report.body_faces;
     report.shell_support_faces=report.support_faces;
+    report.body_by_surface[1]=report.body_faces;
+    report.support_by_surface[1]=report.support_faces;
     for (Id i=0;i<shell_.faces.size();++i) {
         if (i>=sheet_.faces.size() && i<2*sheet_.faces.size()) continue;
         const auto t=shell_.faces[i];
         const Surface triangle{shell_.positions[t[0]],shell_.positions[t[1]],shell_.positions[t[2]]};
         const bool body=collider_.intersects(body_,triangle);
         const bool support=support_collider_.intersects(support_,triangle);
-        if (body) ++report.shell_body_faces;
-        if (support) ++report.shell_support_faces;
+        const Id side=i<sheet_.faces.size()?0u:2u;
+        if (body) {++report.shell_body_faces;++report.body_by_surface[side];}
+        if (support) {++report.shell_support_faces;++report.support_by_surface[side];}
         if (body || support) for (auto k:t) crossed[shell_.source[k]]=true;
     }
     for (Id i=0;i<x.size();++i) if (mark[i]) report.markers.push_back(i);

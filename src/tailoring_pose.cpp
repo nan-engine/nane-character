@@ -23,10 +23,11 @@ V3 deform(V3 p,const CookedSkinVertex& skin,Matrices motion,float w=1) {
     return q;
 }
 V3 normal(V3 v) {return glm::dot(v,v)>1.e-15f?glm::normalize(v):V3(0,1,0);}
-void append_garment(Body& support,const Garment& g,float height,Matrices motion) {
+void append_garment(Body& support,const Garment& g,float height,Matrices motion,const PoseMix& mix={}) {
     const auto& s=g.sheet;
     ClothShell shell;
     shell.build(g.pattern,s);
+    apply_drapes(shell,g,mix);
     const auto first=Id(support.vertices.size());
     std::vector<V3> normals(s.points.size());
     for (Id i=0;i<s.points.size();++i) {
@@ -45,13 +46,14 @@ void append_garment(Body& support,const Garment& g,float height,Matrices motion)
 }
 } // namespace
 
-void Simulation::layers(const Outfit& o,Id active_slot,Matrices motion) {
+void Simulation::layers(const Outfit& o,Id active_slot,Matrices motion,bool corrected) {
     support_.vertices.clear();
     support_.faces.clear();
     seat_=half_seat_=V3(0);
     layer_count_=0;
     for (const auto& g:o) if (below(g.pattern.slot,active_slot)) {
-        append_garment(support_,g,body_.height,motion);
+        const auto mix=corrected?drape_mix(g.drapes,body_.rig,motion):PoseMix{};
+        append_garment(support_,g,body_.height,motion,mix);
         ++layer_count_;
     }
     layer_points_=Id(support_.vertices.size());
@@ -279,32 +281,36 @@ void spread_arms(const Body& b,std::span<Matrix> motion,float degrees) {
 }
 } // namespace
 
-Id Collider::hand_crossings(const Body& b) const {
+Collider::ArmContacts Collider::arm_contacts(const Body& b) const {
     // Check the input pose separately. Cloth cannot fit between a hand
     // and a thigh if the two body surfaces already pass through each other.
     const ArmChain left(b,0),right(b,1);
     std::vector<std::uint8_t> mask(b.faces.size());
     for (Id f=0;f<b.faces.size();++f) {
-        bool hand=true,arm=false;
+        bool hand=true,arm=false,all_arm=true;
         for (Id i:b.faces[f]) {
             const auto& skin=b.vertices[i].skin;
             const auto j=skin.joints[std::ranges::max_element(skin.weights)-std::begin(skin.weights)];
             const auto tag=std::max(left.member.at(j),right.member.at(j));
             hand&=tag==2;
             arm|=tag>0;
+            all_arm&=tag>0;
         }
-        mask[f]=hand?2:arm?1:0;
+        // Skip mixed shoulder faces on both sides of the comparison.
+        mask[f]=hand?3:all_arm?2:arm?1:0;
     }
-    Id count=0;
-    for (Id f=0;f<mask.size();++f) if (mask[f]==2) {
+    ArmContacts result;
+    for (Id f=0;f<mask.size();++f) if (mask[f]>=2) {
         const auto [i,j,k]=b.faces[f];
-        if (crossing(b,{b.vertices[i].p,b.vertices[j].p,b.vertices[k].p},mask)) ++count;
+        if (!crossing(b,{b.vertices[i].p,b.vertices[j].p,b.vertices[k].p},mask)) continue;
+        if (mask[f]==3) ++result.hand;
+        else ++result.arm;
     }
-    return count;
+    return result;
 }
 
 void Simulation::pose(const Body& bind,const Garment& g,const Outfit& other,Id test,float blend,bool physical,
-                      Pattern& active,Matrices clip,float spread) {
+                      Pattern& active,Matrices clip,float spread,bool corrected) {
     if (!(spread>=0 && spread<=30)) throw std::runtime_error("Use 0 to 30 degrees of arm spread.");
     if (test==clip_pose) {
         if (clip.empty() || clip.size()!=bind.bones) throw std::runtime_error("Select a clip in Studio first.");
@@ -327,7 +333,7 @@ void Simulation::pose(const Body& bind,const Garment& g,const Outfit& other,Id t
     posed.hips=pelvis.y;
     posed.shoulders=joint(bind.soma?11:8).y;
     set_body(std::move(posed));
-    layers(other,g.pattern.slot,motion);
+    layers(other,g.pattern.slot,motion,corrected && !physical);
     const float h=bind.height/1.78f;
     const bool seated=test==1 && blend>.64f;
     if (seated) {
@@ -358,6 +364,7 @@ void Simulation::pose(const Body& bind,const Garment& g,const Outfit& other,Id t
         piece.origin=V3(motion[hip]*glm::vec4(piece.origin,1));
         if (bent) piece.hoop*=1-blend;
     }
+    const auto rest_facing=physical?outward_:std::vector<V3>{};
     if (physical) {
         follow_.resize(sheet_.points.size());
         const auto rotate=[&](Id i,V3 v){return deform(v,g.skin.at(i),motion,0);};
@@ -473,6 +480,7 @@ void Simulation::pose(const Body& bind,const Garment& g,const Outfit& other,Id t
     }
     close_seams();
     if (physical) {
+        closing_folds(g.sheet.positions,rest_facing);
         // Skinning can collapse a row of triangles to a line or put two
         // rows through one another before the first physical step. Transport
         // the tangent vectors rather than copying this local scale change.
@@ -501,6 +509,7 @@ void Simulation::pose(const Body& bind,const Garment& g,const Outfit& other,Id t
                 x[i]=glm::mix(x[i],target,.87f);
             }
             if (pass%7==6) {
+                separate_folds();
                 collide(true);
                 resolve_creases();
                 close_seams();
@@ -512,11 +521,41 @@ void Simulation::pose(const Body& bind,const Garment& g,const Outfit& other,Id t
     } else {
         // Show the same baked vertex transforms as the game, including
         // the expanded lining and rims when weights rotate at a fold.
+        const bool shaped=corrected && !g.drapes.empty();
+        if (shaped) {
+            const auto mix=drape_mix(g.drapes,bind.rig,motion);
+            apply_drapes(shell_,g,mix);
+            float total=0;
+            for (float weight:mix) total+=weight;
+            // Sum non-negative contributions. Subtracting the bind loft
+            // repeatedly can turn fully compressed padding slightly negative.
+            const float rest=std::max(0.f,1.f-total);
+            for (Id i=0;i<sheet_.points.size();++i) {
+                sheet_.gauge[i]*=rest;
+                if (!sheet_.loft.empty()) sheet_.loft[i]*=rest;
+                for (Id k=0;k<g.drapes.size();++k) if (mix[k]>0) {
+                    const auto& point=g.drapes[k]->points.at(i);
+                    sheet_.gauge[i]+=mix[k]*point.gauge;
+                    if (!sheet_.loft.empty()) sheet_.loft[i]+=mix[k]*point.loft;
+                }
+            }
+        }
         for (Id i=0;i<shell_.positions.size();++i) {
             const auto& w=g.skin[shell_.source[i]];
-            shell_.positions[i]=deform(shell_.positions[i],w,motion);
-            shell_.normals[i]=normal(deform(shell_.normals[i],w,motion,0));
+            if (!shaped) {
+                shell_.positions[i]=deform(shell_.positions[i],w,motion);
+                shell_.normals[i]=normal(deform(shell_.normals[i],w,motion,0));
+                continue;
+            }
+            Matrix skinning(0);
+            for (Id j=0;j<4;++j) if (w.weights[j]>0) skinning+=w.weights[j]*motion.at(w.joints[j]);
+            shell_.positions[i]=V3(skinning*glm::vec4(shell_.positions[i],1));
+            const glm::mat3 linear(skinning);
+            const auto normals=std::abs(glm::determinant(linear))>1.e-8f?glm::transpose(glm::inverse(linear)):linear;
+            shell_.normals[i]=normal(normals*shell_.normals[i]);
         }
+        if (shaped) for (Id i=0;i<sheet_.positions.size();++i)
+            sheet_.positions[i]=shell_.positions[sheet_.positions.size()+i];
     }
     previous_=sheet_.positions;
     measure_strain();
@@ -525,6 +564,55 @@ void Simulation::pose(const Body& bind,const Garment& g,const Outfit& other,Id t
 
 namespace nane::tailoring {
 namespace {
+constexpr std::uint8_t reason(WeightLimit limit) { return std::uint8_t(1U<<unsigned(limit)); }
+Id influences(const CookedSkinVertex& skin) {
+    return Id(std::ranges::count_if(skin.weights,[](float w){return w>0;}));
+}
+// Only fill unused lanes. A new influence must be both a direct relative
+// in the rig and a neighbour on the stitched sheet. A child on a different
+// branch (for example the other thigh) cannot cross a folded contact.
+void extend_skin(const Sheet& rest,const Body& body,const Skin& original,Skin& output,std::span<Id> lanes) {
+    std::vector<std::vector<Id>> neighbours(rest.points.size());
+    for (auto t:rest.faces) {
+        for (Id& k:t) k=rest.points[k].weld;
+        for (Id j=0;j<3;++j) neighbours[t[j]].push_back(t[(j+1)%3]);
+    }
+    std::array<float,max_skeleton_bones> votes{};
+    for (Id i=0;i<rest.points.size();++i) {
+        if (rest.points[i].weld!=i || influences(original[i])==4) continue;
+        auto& skin=output[i];
+        votes.fill(0);
+        for (Id j:neighbours[i]) for (Id k=0;k<4;++k) {
+            const auto joint=original[j].joints[k];
+            const float w=original[j].weights[k];
+            if (w<=.001f || joint>=body.bones || influence(original[i],joint)>0) continue;
+            for (Id l=0;l<4;++l) {
+                if (original[i].weights[l]<=.01f) continue;
+                const auto base=original[i].joints[l];
+                if (body.rig.bones[base].parent_index==joint || body.rig.bones[joint].parent_index==base) {
+                    votes[joint]+=w;
+                    break;
+                }
+            }
+        }
+        // Avoid reaching across the midline from a central parent, even
+        // where both legs or sleeves meet in a single Y-shaped seam.
+        Id k=0;
+        const float centre=body.joint(body.soma?0:1).x;
+        while (k<4) {
+            if (skin.weights[k]>0) {++k;continue;}
+            const auto best=std::ranges::max_element(votes);
+            if (*best<.025f) break;
+            const auto j=Id(best-votes.begin());
+            *best=0;
+            const float side=body.joint(j).x-centre;
+            if (std::abs(side)>.022f*body.height && (rest.positions[i].x-centre)*side<=0) continue;
+            skin.joints[k]=std::uint16_t(j);
+            lanes[i]|=1u<<k;
+            ++k;
+        }
+    }
+}
 // Validate the actual linear skinning of both sides and the rim. A vertex
 // test alone misses edges that cut through a fold as two joints rotate.
 struct WeightPose {
@@ -569,8 +657,8 @@ struct WeightPose {
             const auto [a,b,c]=mesh.faces[f];
             return Surface{reference[a],reference[b],reference[c]};
         };
-        const auto reject=[&](Id f) {
-            for (auto k:mesh.faces[f]) blocked[root(k)]=1;
+        const auto reject=[&](Id f,WeightLimit why=WeightLimit::body) {
+            for (auto k:mesh.faces[f]) blocked[root(k)]|=reason(why);
         };
         const auto restrict_pair=[&](Id f,Id j) {
             // A pair often crosses because of one corner. Test its return
@@ -596,8 +684,8 @@ struct WeightPose {
                 choice=point;
                 cost=value;
             }
-            if (choice!=UINT32_MAX) blocked[choice]=1;
-            else {reject(f);reject(j);}
+            if (choice!=UINT32_MAX) blocked[choice]|=reason(WeightLimit::fold);
+            else {reject(f,WeightLimit::fold);reject(j,WeightLimit::fold);}
         };
         const auto deeper=[&](V3 from,V3 to) {
             const float depth=inside(to);
@@ -606,7 +694,7 @@ struct WeightPose {
         for (Id i=0;i<rest.points.size();++i) {
             const auto k=i+rest.points.size();
             const auto p=mesh.vertices[k].p;
-            if (p!=reference[k] && deeper(reference[k],p)) blocked[rest.points[i].weld]=1;
+            if (p!=reference[k] && deeper(reference[k],p)) blocked[rest.points[i].weld]|=reason(WeightLimit::body);
         }
         Id cleared=0;
         new_contacts.clear();
@@ -628,7 +716,7 @@ struct WeightPose {
                     new_contacts.push_back(f);
                 else reject(f);
             }
-            if (obstacles.intersects(support,t) && !obstacles.intersects(support,old)) reject(f);
+            if (obstacles.intersects(support,t) && !obstacles.intersects(support,old)) reject(f,WeightLimit::support);
 
             // Ignore the source face and existing pairs only. A triangle
             // already in a fold can still acquire a second intersection.
@@ -659,14 +747,83 @@ struct WeightPose {
 };
 } // namespace
 
-Skin Simulation::learn(const Simulation& fitting,const Skin& original,float strength) const {
+Skin Simulation::learn(const Simulation& fitting,const Skin& original,float strength,
+                       WeightReport* report,const Drapes& examples) const {
     const auto& bind=fitting.body();
     const auto& rest=fitting.sheet();
     const auto size=rest.points.size();
     if (motion_.empty() || !steps_ || follow_.empty() || original.size()!=size || size!=sheet_.points.size() ||
         !(strength>=0 && strength<=1)) throw std::runtime_error("Settle the garment in a test pose before fitting weights.");
     Skin output=original;
+    if (report) {
+        *report={};
+        report->points=Id(size);
+        for (const auto& v:original) {
+            report->single+=influences(v)==1;
+            report->near_rigid+=std::ranges::count_if(v.weights,[](float w){return w>.0001f;})==1;
+        }
+    }
     if (strength==0) return output;
+    std::vector<std::uint8_t> reduced(size);
+    // Include other poses in the objective before applying contact limits.
+    // Each contact plane and the motion penalty contribute a 4x4 quadratic
+    // at a root. Repeated sweeps only need the small accumulated matrices.
+    struct Objective {
+        std::array<float,4> linear{};
+        std::array<std::array<float,4>,4> matrix{};
+    };
+    std::vector<Objective> goals(size);
+    std::vector<Id> lanes(size);
+    extend_skin(rest,bind,original,output,lanes);
+    std::vector<WeightPose> guards;
+    if (examples.size()>max_drapes) throw std::runtime_error("Too many weight fitting examples.");
+    guards.reserve(clip_pose+examples.size());
+    std::vector<float> factor(size,1);
+    for (Id test=1;test<=clip_pose+examples.size();++test) {
+        const auto m=test>clip_pose?examples[test-clip_pose-1]->motion:
+            test==clip_pose?motion_:pose_matrices(bind,test,1.f);
+        if (m.size()!=bind.bones) throw std::runtime_error("A captured drape uses a different skeleton.");
+        if ((test!=clip_pose && m==motion_) || std::ranges::any_of(guards,[&](const auto& g){return m==g.motion;}))
+            continue;
+        auto& g=guards.emplace_back();
+        g.body=bind;
+        for (auto& v:g.body.vertices) {
+            v.p=deform(v.p,v.skin,m);
+            v.normal=normal(deform(v.normal,v.skin,m,0));
+        }
+        g.collider.build(g.body);
+        g.motion=m;
+        Seat seat{seat_,half_seat_};
+        if (test==1) {
+            const Id hip=bind.soma?0:1;
+            seat=seat_bounds(g.body,V3(m[hip]*glm::vec4(bind.joint(hip),1)));
+        } else if (test!=clip_pose) seat={};
+        g.prepare(fitting,original,seat.center,seat.half);
+        g.base.resize(size);
+        g.delta.resize(size);
+        if (test==clip_pose) continue;
+        const auto example=std::ranges::find_if(examples,[&](const auto& e){return e->motion==m;});
+        const float match=example==examples.end()?0.f:1.f/std::sqrt(float(examples.size()));
+        if (match && report) ++report->examples;
+        for (Id i=0;i<size;++i) if (rest.points[i].weld==i) {
+            const auto x=deform(rest.positions[i],original[i],m);
+            const auto q=g.collider.nearest(g.body,x);
+            const auto d=glm::dot(q.p-x,q.n);
+            const float contact=glm::smoothstep(-.005f,.001f,d)*12.f;
+            const auto goal_delta=match?(*example)->points.at(i).position-x:V3(0);
+            auto& goal=goals[i];
+            std::array<V3,4> move{};
+            for (Id j=0;j<4;++j)
+                move[j]=V3(m[output[i].joints[j]]*glm::vec4(rest.positions[i],1))-x;
+            for (Id j=0;j<4;++j) {
+                const float along=glm::dot(move[j],q.n);
+                goal.linear[j]+=contact*along*std::max(0.f,d+.0015f)+match*glm::dot(move[j],goal_delta);
+                for (Id k=0;k<4;++k)
+                    goal.matrix[j][k]+=(.12f+match)*glm::dot(move[j],move[k])+contact*along*glm::dot(move[k],q.n);
+            }
+        }
+    }
+    if (report) report->poses=Id(guards.size());
     // Smooth displacements across the sewn graph. Averaging bone indices or
     // independent weight deltas would mix unrelated axes on opposite limbs.
     struct Sample {
@@ -678,7 +835,9 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
     std::vector<Sample> rows(size);
     for (Id i=0;i<size;++i) if (i==rest.points[i].weld) {
         auto& row=rows[i];
-        const auto point=follow_[i];
+        // Contact preconditioning may already have corrected the follow
+        // field. Fit the actual exported skin, including the original offset.
+        const auto point=deform(rest.positions[i],original[i],motion_);
         const auto nearest=collider_.nearest(body_,point);
         row.normal=nearest.n;
         row.depth=glm::dot(nearest.p-point,nearest.n);
@@ -686,7 +845,7 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
         const float radius=std::max(.038f,row.depth+.006f);
         row.target=delta*std::min(1.f,radius/std::max(.0001f,glm::length(delta)));
         for (Id k=0;k<4;++k)
-            row.joint[k]=V3(motion_.at(original[i].joints[k])*glm::vec4(rest.positions[i],1));
+            row.joint[k]=V3(motion_.at(output[i].joints[k])*glm::vec4(rest.positions[i],1));
     }
     for (const auto& t:rest.faces) for (Id k:t) rows[rest.points[k].weld].neighbours+=2;
     for (Id sweep=0;sweep<12;++sweep) {
@@ -710,14 +869,20 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
             const auto& before=original[i];
             auto& skin=output[i];
             for (Id a=0;a<4;++a) for (Id b=a+1;b<4;++b) {
-                if (before.weights[a]==0 || before.weights[b]==0) continue;
+                if ((!before.weights[a] && !(lanes[i]&(1U<<a))) ||
+                    (!before.weights[b] && !(lanes[i]&(1U<<b)))) continue;
                 const auto delta=row.joint[a]-row.joint[b];
                 const float along=glm::dot(delta,row.normal);
                 const float bias=36*contact*along;
-                const float curvature=(fidelity+smooth)*glm::dot(delta,delta)+bias*along;
+                const auto& goal=goals[i];
+                const auto& A=goal.matrix;
+                const float curvature=(fidelity+smooth)*glm::dot(delta,delta)+bias*along+
+                    A[a][a]+A[b][b]-2*A[a][b];
                 if (curvature<1.e-9f) continue;
                 const auto residual=target-(fidelity+smooth)*row.offset;
-                const float slope=glm::dot(residual,delta)+bias*(push-glm::dot(row.offset,row.normal));
+                float slope=glm::dot(residual,delta)+bias*(push-glm::dot(row.offset,row.normal))+
+                    goal.linear[a]-goal.linear[b];
+                for (Id j=0;j<4;++j) slope-=(A[a][j]-A[b][j])*(skin.weights[j]-before.weights[j]);
                 auto& u=skin.weights[a];
                 auto& v=skin.weights[b];
                 const float penalty=(u-before.weights[a])-(v-before.weights[b]);
@@ -732,40 +897,25 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
     for (Id i=0;i<size;++i) {
         const auto root=rest.points[i].weld;
         if (i!=root) {output[i]=output[root];continue;}
-        const auto delta=sheet_.positions[i]-follow_[i];
+        const auto delta=sheet_.positions[i]-deform(rest.positions[i],original[i],motion_);
         const auto& row=rows[i];
         float f=strength;
         while (f>.005f && glm::length(delta-f*row.offset)>glm::length(delta)+.000001f) f*=.5f;
-        if (f<=.005f) output[i]=original[i];
-        else for (Id j=0;j<4;++j)
+        if (f<=.005f || glm::dot(row.offset,row.offset)<1.e-12f) {
+            if (glm::dot(delta,delta)>1.e-12f)
+                reduced[i]|=reason(influences(original[i])==1 && !lanes[i]?WeightLimit::single:WeightLimit::residual);
+            output[i]=original[i];
+        } else for (Id j=0;j<4;++j) {
             output[i].weights[j]=glm::mix(original[i].weights[j],output[i].weights[j],f);
+            if (output[i].weights[j]==0) output[i].joints[j]=original[i].joints[j];
+        }
     }
     // Guard the change against the other test poses as well. Damp edits on
     // the welded graph if they overstretch an edge, expose a new contact
     // or deepen an existing one. A folded skirt cannot be reproduced
     // exactly by linear skinning, particularly on the far side of a joint.
-    std::vector<WeightPose> guards;
-    guards.reserve(clip_pose);
-    std::vector<float> factor(size,1);
-    for (Id test=1;test<=clip_pose;++test) {
-        const auto m=test==clip_pose?motion_:pose_matrices(bind,test,1.f);
-        if (test!=clip_pose && m==motion_) continue;
-        auto& g=guards.emplace_back();
-        g.body=bind;
-        for (auto& v:g.body.vertices) {
-            v.p=deform(v.p,v.skin,m);
-            v.normal=normal(deform(v.normal,v.skin,m,0));
-        }
-        g.collider.build(g.body);
-        g.motion=m;
-        Seat seat{seat_,half_seat_};
-        if (test==1) {
-            const Id hip=bind.soma?0:1;
-            seat=seat_bounds(g.body,V3(m[hip]*glm::vec4(bind.joint(hip),1)));
-        } else if (test!=clip_pose) seat={};
-        g.prepare(fitting,original,seat.center,seat.half);
-        g.base.resize(size);
-        g.delta.resize(size);
+    for (auto& g:guards) {
+        const auto& m=g.motion;
         for (Id i=0;i<size;++i) {
             const auto root=rest.points[i].weld;
             const auto x=g.base[i]=deform(rest.positions[i],original[i],m);
@@ -774,9 +924,13 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
             if (root!=i || length<1.e-6f) continue;
             const float depth=g.inside(x);
             float& f=factor[i];
+            if (length*f>.019f) reduced[i]|=reason(WeightLimit::strain);
             f=std::min(f,.019f/length);
             if (depth+length*f<0) continue;
-            while (f>.005f && g.inside(x+f*d)>std::max(.0006f,depth-.00001f)) f*=.5f;
+            while (f>.005f && g.inside(x+f*d)>std::max(.0006f,depth-.00001f)) {
+                f*=.5f;
+                reduced[i]|=reason(WeightLimit::body);
+            }
             if (f<=.005f) f=0;
         }
         g.limit.resize(rest.faces.size());
@@ -792,9 +946,10 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
         bool changed=false;
         for (const auto& g:guards) {
             const auto move=[&](Id j){return g.delta[j]*factor[rest.points[j].weld];};
-            const auto restrict=[&](Id j,float f){
+            const auto restrict=[&](Id j,float f,WeightLimit why){
                 const auto i=rest.points[j].weld;
                 if (factor[i]<=0) return;
+                reduced[i]|=reason(why);
                 reduce[i]=std::min(reduce[i],f);
                 changed=true;
             };
@@ -805,7 +960,7 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
                 const float d=glm::length(delta);
                 const float depth=g.limit[k];
                 if (d>.00001f && depth+d>0 && g.inside((g.base[a]+g.base[b]+g.base[c])/3.f+delta)>
-                    std::max(.0006f,depth-.00001f)) for (Id i:t) restrict(i,.5f);
+                    std::max(.0006f,depth-.00001f)) for (Id i:t) restrict(i,.5f,WeightLimit::body);
                 for (Id j=0;j<3;++j) {
                     const Id u=t[j],v=t[(j+1)%3];
                     const auto diff=move(u)-move(v);
@@ -814,7 +969,7 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
                     const auto edge=g.base[u]-g.base[v];
                     if (glm::length(diff)>limit && glm::length(edge+diff)>glm::length(edge)+limit) {
                         const float f=limit/glm::length(diff);
-                        restrict(u,f);restrict(v,f);
+                        restrict(u,f,WeightLimit::strain);restrict(v,f,WeightLimit::strain);
                     }
                 }
             }
@@ -828,25 +983,65 @@ Skin Simulation::learn(const Simulation& fitting,const Skin& original,float stre
     // Reducing one sample can expose a crossing on a neighbouring triangle.
     // Retry locally, then discard only those welded edits. Fall back to the
     // original weights if the remaining changes cannot be certified.
+    const auto finish=[&](const Skin& result,bool certified) {
+        if (!report) return;
+        for (Id i=0;i<size;++i) {
+            const auto root=rest.points[i].weld;
+            const auto reason_mask=certified?reduced[root]:reason(WeightLimit::uncertified);
+            if (original[i]!=result[i]) {
+                ++report->changed;
+                if (reason_mask) ++report->limited;
+                for (Id j=0;j<4;++j) if (result[i].weights[j]>0 && !original[i].weights[j]) {
+                    ++report->expanded;break;
+                }
+            } else if (reason_mask) {
+                ++report->rejected;
+                for (Id j=0;j<report->reasons.size();++j)
+                    if (reason_mask&(1U<<j)) ++report->reasons[j];
+            }
+        }
+    };
     Skin proposed=original;
     std::vector<std::uint8_t> blocked(size);
-    for (Id pass=0;pass<9;++pass) {
+    auto adjacent=blocked;
+    for (Id pass=0;pass<12;++pass) {
         for (Id i=0;i<size;++i) {
             const auto root=rest.points[i].weld;
             if (root!=i) {proposed[i]=proposed[root];continue;}
             if (!factor[i]) {proposed[i]=original[i];continue;}
+            proposed[i].joints=output[i].joints;
             for (Id k=0;k<4;++k)
                 proposed[i].weights[k]=glm::mix(original[i].weights[k],output[i].weights[k],factor[i]);
         }
         std::fill(blocked.begin(),blocked.end(),std::uint8_t{});
         for (auto& g:guards) g.check(fitting,proposed,blocked);
+        if (pass>=4) {
+            // Reverting just one point may push a crossing one triangle
+            // farther along a seam. Withdraw a small welded neighbourhood,
+            // then certify every pose again before accepting the rest.
+            const Id rings=1u<<(std::min(3u,(pass-4)/2));
+            for (Id r=0;r<rings;++r) {
+                adjacent=blocked;
+                for (const auto& t:rest.faces) {
+                    std::uint8_t mask=0;
+                    for (Id k:t) mask|=blocked[rest.points[k].weld];
+                    if (mask) for (Id k:t) adjacent[rest.points[k].weld]|=mask;
+                }
+                blocked.swap(adjacent);
+            }
+        }
         bool changed=false;
         for (Id i=0;i<size;++i) if (blocked[i] && factor[i]>0 && proposed[i]!=original[i]) {
+            reduced[i]|=blocked[i];
             factor[i]=pass<2?.4f*factor[i]:0.f;
             changed=true;
         }
-        if (!changed) return proposed;
+        if (!changed) {
+            finish(proposed,true);
+            return proposed;
+        }
     }
+    finish(original,false);
     return original;
 }
 } // namespace nane::tailoring

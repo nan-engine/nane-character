@@ -955,7 +955,20 @@ void StudioMotion::attach(CharacterStudioShell& s) {
     }
     if (s.imported_) {
         s.package_.identity.display_name=field(source,"name",s.package_.identity.display_name);
-        if (!pending_import(s)) bind_imported_head(s, s.imported_->root/path(s.imported_->model));
+        if (!pending_import(s)) {
+            bind_imported_head(s, s.imported_->root/path(s.imported_->model));
+            transfer_source.clear();
+            transfer_reference.clear();
+            transfer_sections.clear();
+            target_sections.clear();
+            transfer_report.clear();
+            const auto link=publication.value("link",Json::object());
+            fit_by_bones=field(link,"mode")=="bones";
+            keep_target_weights=link.value("keep_weights",true);
+            source_materials=link.value("source_materials",false);
+            fold_poses=link.value("fold_poses",Json::array());
+            if (!fold_poses.is_array() || fold_poses.size()>8) fold_poses=Json::array();
+        }
     }
     assign(display_name,s.package_.identity.display_name);
     std::error_code ec;
@@ -1110,9 +1123,20 @@ bool StudioMotion::start(CharacterStudioShell& s, Json request) {
                 }
                 if (s.imported_) {
                     if (profile_path.empty()) throw std::runtime_error("Open a skinned character in the project's assets folder.");
-                    if (graft_base.empty() || !file(graft_base))
+                    auto intact=graft_base;
+                    if (pending_import(s) && !s.gnm_edit_dir_.dir.empty()) {
+                        // A fit and a portrait edit can precede the same Save.
+                        // The last published neck still carries the old outfit.
+                        const auto staged=s.gnm_edit_dir_.dir/"graft/studio.naneasset.json";
+                        const auto meta=read(staged);
+                        if (meta.contains("studio_transfer")) {
+                            intact=meta.value("studio_gnm",false)?staged.parent_path()/"base/studio.naneasset.json":staged;
+                            request["wardrobe_preview"]=meta.at("studio_transfer");
+                        }
+                    }
+                    if (intact.empty() || !file(intact))
                         throw std::runtime_error("The original body is missing. Reopen the source model.");
-                    request["body"] = utf8(graft_base);
+                    request["body"] = utf8(intact);
                     const auto input = path(field(request,"source"));
                     if (ImportedCharacter::accepts(input)) {
                         if (!studio_head(input)) throw std::runtime_error("Select a Studio GNM head.naneasset.json.");
@@ -1205,13 +1229,14 @@ bool StudioMotion::start(CharacterStudioShell& s, Json request) {
         write(dir/"request.json",request);
         auto next = std::make_unique<Process>();
         next->generation = action == "generate";
-        next->head = shape || action == "face_identity" || action == "face_head";
+        next->head = shape || action == "fit_target" || action == "face_identity" || action == "face_head";
         next->request = std::move(request);
         next->character = s.character_path_;
         next->run(dir);
         next->started = std::chrono::steady_clock::now();
         process = std::move(next);
-        notice = shape ? "Building GNM Body..." : building_head() ? "Building GNM head..." :
+        notice = action=="fit_target" ? "Comparing binds and fitting the wardrobe..." :
+            shape ? "Building GNM Body..." : building_head() ? "Building GNM head..." :
             generating() ? "Starting Kimodo..." : "Starting " + action + "...";
         return true;
     } catch (const std::exception& e) {
@@ -1534,10 +1559,12 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
                             if (g.hand_weights) {
                                 g.pattern=std::move(pattern);
                                 g.sheet=sim.sheet();
+                                g.drapes.clear();
                             } else g=sim.bake(pattern);
                         }
                     }
-                    tailoring::stage_gnm(generated,work/"graft",garments);
+                    const auto options=tailoring::export_options(s.imported_->root/path(s.imported_->model));
+                    tailoring::stage_gnm(generated,work/"graft",garments,options);
                 }
                 if (groom) {
                     // New topology and fitted clothes need fresh attachments.
@@ -1545,6 +1572,7 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
                     fs::rename(work/"graft",work/"ungroomed");
                     hair::stage_body(work/"ungroomed/studio.naneasset.json",work/"graft",groom);
                 }
+                tailoring::retain_clips(s.imported_->root/path(s.imported_->model),work/"graft/studio.naneasset.json");
                 preview_import(s,work/"graft/studio.naneasset.json",true);
                 s.gnm_edit_dir_=std::move(workspace);
                 imported_head_dirty=true;
@@ -1576,6 +1604,23 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
                 }
                 notice="Created "+utf8(out.filename())+" / GNM Body";
             }
+        } else if (action=="fit_target") {
+            if (!same || !s.imported_ || s.package_dirty_ || request.at("revision")!=s.package_revision_ ||
+                active_model(s.character_path_)!=path(field(request,"target")) ||
+                !wardrobe_target_current(s.project_directory_/"assets",s.character_path_,request.at("link")) ||
+                !wardrobe_source_current(s.project_directory_/"assets",request.at("link")))
+                throw std::runtime_error("The source or target changed during fitting. Compare them again.");
+            transfer_report=result;
+            fold_poses=request.value("fold_poses",Json::array());
+            if (request.at("inspect")==true) {
+                notice="Bind and garment checks finished. No changes were applied.";
+                return;
+            }
+            preview_import(s,work/"graft/studio.naneasset.json");
+            imported_head_dirty=true;
+            s.gnm_edit_dir_=std::move(workspace);
+            s.mark_package_dirty();
+            notice="Preview the wardrobe on the target animations. Save to publish this revision.";
         } else if (action == "face_setup") {
             check_face_models();
             if (!(body_ready && glr_ready && gmr_ready)) throw std::runtime_error("Incomplete face model installation.");
@@ -1584,6 +1629,9 @@ void StudioMotion::poll(CharacterStudioShell& s, ICharacterStudioTool& tool) {
             if (!same || request.at("revision") != s.package_revision_ || request.contains("body") != s.imported_.has_value())
                 throw std::runtime_error("The character changed during fitting. Your edits were kept.");
             if (s.imported_) {
+                if (request.contains("wardrobe_preview"))
+                    carry_wardrobe_preview(path(field(request,"body")),work/"graft/studio.naneasset.json",
+                                           request.at("wardrobe_preview"));
                 preview_import(s, work/"graft/studio.naneasset.json");
                 imported_head_dirty = true;
                 s.mark_package_dirty();
@@ -1837,6 +1885,7 @@ void StudioMotion::bind_imported_head(CharacterStudioShell& s, const Path& asset
         }
     }
     sync_identity(has_portrait ? asset : s.package_.gnm_head);
+    refresh_publication(s);
 }
 
 void StudioMotion::preview_import(CharacterStudioShell& s, const Path& asset, bool reshape) {
@@ -1904,9 +1953,21 @@ void StudioMotion::restore_import(CharacterStudioShell& s) {
     }
     if (!s.imported_ || s.package_.gnm_head.empty() || graft_base.empty())
         throw std::runtime_error("Open a character with a replaced head first.");
-    preview_import(s, graft_base);
-    imported_head_dirty = active_model(s.character_path_) != graft_base;
-    s.gnm_edit_dir_.reset();
+    // The preview may own an unpublished cut. Restoring just the head
+    // must keep this outfit and its dependency checks through the next Save.
+    CharacterStudioShell::ScopedTempPreviewDir restored;
+    if (pending_import(s) && !s.gnm_edit_dir_.dir.empty()) {
+        const auto staged=s.gnm_edit_dir_.dir/"graft";
+        const auto meta=read(staged/"studio.naneasset.json");
+        if (meta.contains("studio_transfer")) {
+            std::string error;
+            if (!restored.create("nane_motion",error)) throw std::runtime_error(error);
+            stage_wardrobe_bind(staged/"base/studio.naneasset.json",restored.dir/"graft",meta.at("studio_transfer"));
+        }
+    }
+    preview_import(s,restored.dir.empty()?graft_base:restored.dir/"graft/studio.naneasset.json");
+    imported_head_dirty = !restored.dir.empty() || active_model(s.character_path_) != graft_base;
+    s.gnm_edit_dir_=std::move(restored);
     s.mark_package_dirty();
     s.package_dirty_ = imported_head_dirty;
     last_error.clear();
@@ -1940,11 +2001,21 @@ bool StudioMotion::save_import(CharacterStudioShell& s, std::string& error) {
         profile["history"].push_back(field(profile,"active"));
         auto target = graft_base;
         ImportedCharacter saved;
-        const bool restoring_head = !has_body && s.package_.gnm_head.empty();
+        const auto temp = s.gnm_edit_dir_.dir/"graft";
+        auto staged = s.gnm_edit_dir_.dir.empty()?Json::object():read(temp/"studio.naneasset.json");
+        const bool transfer = staged.contains("studio_transfer");
+        if (transfer && !wardrobe_source_current(s.project_directory_/"assets",staged.at("studio_transfer")))
+            throw std::runtime_error("The wardrobe source changed after fitting. Reopen and compare it again.");
+        if (transfer) {
+            auto& link=staged.at("studio_transfer");
+            if (!wardrobe_target_current(s.project_directory_/"assets",doc,link))
+                throw std::runtime_error("Target dependencies changed after fitting. Reopen and compare again.");
+            link.erase("pending_target");
+        }
+        const bool restoring_head = !transfer && !has_body && s.package_.gnm_head.empty();
         if (!restoring_head) {
             if (!s.imported_->save_pose(error)) return false;
             folder = unique_folder(s.project_directory_,base/"_studio_versions"/doc.stem().stem(),"gnm");
-            const auto temp = s.gnm_edit_dir_.dir/"graft";
             for (const auto& entry : fs::recursive_directory_iterator(temp)) {
                 const auto out = folder/entry.path().lexically_relative(temp);
                 if ((GetFileAttributesW(entry.path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
@@ -1954,12 +2025,22 @@ bool StudioMotion::save_import(CharacterStudioShell& s, std::string& error) {
                 else throw std::runtime_error("Unexpected file in GNM revision.");
             }
             const auto license = executable_directory().value()/"character_studio/LICENSES/GOOGLE_GNM.txt";
-            fs::copy_file(license,folder/"GOOGLE_GNM.txt");
-            if (!has_body) fs::copy_file(license,folder/"portrait/GOOGLE_GNM.txt");
+            if (has_body || !s.package_.gnm_head.empty()) fs::copy_file(license,folder/"GOOGLE_GNM.txt");
+            if (!s.package_.gnm_head.empty()) fs::copy_file(license,folder/"portrait/GOOGLE_GNM.txt");
             target = folder/"studio.naneasset.json";
-            if (!has_body) {
-                auto meta = read(target);
-                meta["gnm_source"] = graft_base == doc ? "" : utf8(graft_base.lexically_relative(base));
+            if (transfer && !staged.value("studio_gnm",false)) write(target,staged);
+            if (staged.value("studio_gnm",false)) {
+                auto meta = staged;
+                const auto intact = transfer ? folder/"base/studio.naneasset.json" : graft_base;
+                meta["gnm_source"] = intact == doc ? "" : utf8(intact.lexically_relative(base));
+                if (transfer) {
+                    // Restoring the original head later activates this file
+                    // directly. It needs the identical, committed wardrobe link.
+                    auto bind=read(intact);
+                    bind["studio_transfer"]=meta.at("studio_transfer");
+                    write(intact,bind);
+                } else if (publication.contains("link"))
+                    meta["studio_transfer"]=publication.at("link");
                 write(target,meta);
             }
             if (!saved.load(target,error)) throw std::runtime_error(error);
@@ -1978,7 +2059,8 @@ bool StudioMotion::save_import(CharacterStudioShell& s, std::string& error) {
             s.gnm_edit_dir_.reset();
         }
         imported_head_dirty = false;
-        notice = restoring_head ? "Restored the original head in Studio and in the game." :
+        notice = transfer ? "Saved the fitted wardrobe, target rig and editable source link." :
+            restoring_head ? "Restored the original head in Studio and in the game." :
             "Saved editable GNM revision and updated the game model.";
         return true;
     } catch (const std::exception& e) {
@@ -2067,8 +2149,235 @@ void StudioMotion::undo_blend(CharacterStudioShell& s,ICharacterStudioTool& tool
     activate(s,tool,previous.empty() ? s.character_path_ : s.character_path_.parent_path()/path(previous),next);
 }
 
+void StudioMotion::refresh_publication(const CharacterStudioShell& s) {
+    publication=profile_path.empty()?Json::object():
+        imported_publication_state(s.project_directory_/"assets",s.character_path_,source);
+}
+
+bool StudioMotion::fit_target(CharacterStudioShell& s,const Json& options) {
+    if (process || s.package_dirty_ || pending_import(s))
+        throw std::runtime_error("Save or discard the current edits before fitting a wardrobe.");
+    if (!s.imported_ || has_body || profile_path.empty())
+        throw std::runtime_error("Open the target rig in project assets first.");
+    const auto active=s.imported_->root/path(s.imported_->model);
+    auto request=wardrobe_transfer_request(s.project_directory_/"assets",s.character_path_,active,graft_base,options);
+    request["revision"]=s.package_revision_;
+    transfer_report=Json::object();
+    return start(s,std::move(request));
+}
+
+void StudioMotion::transfer_panel(CharacterStudioShell& s,ICharacterStudioTool& tool) {
+    if (!ImGui::CollapsingHeader("Game model")) return;
+    if (ImGui::SmallButton("Check version")) refresh_publication(s);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s",field(publication,"status").c_str());
+    ImGui::TextWrapped("%s",field(publication,"target").c_str());
+    if (const auto active=field(publication,"revision");!active.empty()) {
+        ImGui::TextWrapped("Revision   %s",active.c_str());
+        ImGui::TextDisabled("%s",field(publication,"at_utc","No export date").c_str());
+    }
+    if (publication.contains("error")) ImGui::TextWrapped("%s",field(publication,"error").c_str());
+    if (has_body) return;
+    if (publication.contains("link")) {
+        const auto& link=publication.at("link");
+        ImGui::TextWrapped("Wardrobe   %s",field(link,"source").c_str());
+        ImGui::TextDisabled("%s",publication.value("source_current",false)?
+                            "Source revision is current":"Source changed or missing");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",field(link,"revision").c_str());
+    }
+    ImGui::BeginDisabled(process || s.package_dirty_);
+    const bool undo=source.contains("history") && !source["history"].empty() && ImGui::Button("Undo saved revision");
+    ImGui::SeparatorText("Wardrobe from another rig");
+    if (ImGui::Button("Choose source...")) {
+        auto p=pick(s.window_.handle,L"Saved character\0*.naneasset.json\0",s.project_directory_/"assets");
+        if (!p.empty()) {
+            transfer_source=p;
+            transfer_reference.clear();
+            transfer_report.clear();
+            transfer_sections.clear();
+            target_sections.clear();
+        }
+    }
+    if (!transfer_source.empty()) ImGui::TextWrapped("%s",utf8(transfer_source.filename()).c_str());
+    if (ImGui::Checkbox("Fit to bones",&fit_by_bones)) transfer_report.clear();
+    ImGui::SetItemTooltip("Map each joint along its own chain. Check the fit before saving. The game rig keeps its own palette.");
+    if (!fit_by_bones) {
+        ImGui::TextWrapped("Use a matching fitted cut as a reference. Only changes since the reference move the cloth.");
+        if (ImGui::Button("Source reference...")) {
+            auto p=pick(s.window_.handle,L"Source revision\0*.naneasset.json\0",
+                        transfer_source.empty()?s.project_directory_/"assets":transfer_source.parent_path());
+            if (!p.empty()) {
+                transfer_reference=p;
+                transfer_report.clear();
+            }
+        }
+        ImGui::SetItemTooltip("Choose the saved cut that matches the target. The first link defaults to the current source.");
+        if (!transfer_reference.empty()) ImGui::TextWrapped("%s",utf8(transfer_reference).c_str());
+        if (ImGui::Checkbox(fold_poses.empty()?"Keep target weights":"Start with target weights",&keep_target_weights))
+            transfer_report.clear();
+    }
+    if (ImGui::Checkbox("Use source materials",&source_materials)) transfer_report.clear();
+    if (ImGui::TreeNode("Fit folds to poses")) {
+        ImGui::TextWrapped("Optional. Add target animation frames to refine cloth weights. Remove all frames to skip this step.");
+        const auto& bones=s.active_skeleton().bones;
+        const bool pose_ready=!s.bind_pose_override_ && s.preview_pose_.bone_count==bones.size() &&
+            std::ranges::find(s.preview_clips_,s.preview_clip_name_,&AnimationClip::name)!=s.preview_clips_.end();
+        ImGui::BeginDisabled(!pose_ready || fold_poses.size()>=8);
+        if (ImGui::SmallButton("Add current pose")) {
+            Json skin=Json::object();
+            for (std::size_t i=0;i<bones.size();++i) {
+                if (bones[i].name.starts_with("morph:")) continue;
+                const auto& matrix=s.preview_pose_.skin_matrices[i];
+                auto& values=skin[bones[i].name];
+                for (int row=0;row<3;++row)
+                    for (int col=0;col<4;++col) values.push_back(matrix[col][row]);
+            }
+            const auto label=s.preview_clip_name_+" / "+std::to_string(std::lround(s.preview_time_*1000.F))+" ms";
+            if (std::ranges::none_of(fold_poses,[&](const Json& item){return item.contains("skin") && item.at("skin")==skin;})) {
+                fold_poses.push_back({{"label",label},{"skin",std::move(skin)}});
+                transfer_report.clear();
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu / 8",fold_poses.size());
+        if (!pose_ready) ImGui::TextWrapped("Select a target clip and pause at a difficult fold.");
+        for (auto i=fold_poses.begin();i!=fold_poses.end();) {
+            ImGui::PushID(static_cast<int>(i-fold_poses.begin()));
+            const bool remove=ImGui::SmallButton("Remove");
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s",field(*i,"label","Invalid sample").c_str());
+            ImGui::PopID();
+            if (remove) {i=fold_poses.erase(i);transfer_report.clear();}
+            else ++i;
+        }
+        ImGui::TreePop();
+    }
+    ImGui::BeginDisabled(transfer_source.empty() && !publication.contains("link"));
+    const bool choose=ImGui::Button(transfer_sections.empty()?"Choose sections...":"Reload sections");
+    ImGui::SetItemTooltip("Map source meshes to the target. Unchecked sections, including hands and footwear, stay on the target.");
+    if (!transfer_sections.empty() && ImGui::TreeNode("Mesh sections")) {
+        for (auto& row:transfer_sections) {
+            ImGui::PushID(row.source.c_str());
+            if (ImGui::Checkbox(row.source.c_str(),&row.selected)) transfer_report.clear();
+            if (row.selected) {
+                ImGui::SetNextItemWidth(-1);
+                const auto label=fit_by_bones?"Match or add":"Match fitted cut";
+                if (ImGui::BeginCombo("##section",row.target.empty()?label:row.target.c_str())) {
+                    if (ImGui::Selectable(label,row.target.empty())) {row.target.clear();transfer_report.clear();}
+                    for (const auto& name:target_sections)
+                        if (ImGui::Selectable(name.c_str(),row.target==name)) {row.target=name;transfer_report.clear();}
+                    ImGui::EndCombo();
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
+    ImGui::BeginDisabled(!transfer_sections.empty() && std::ranges::none_of(transfer_sections,&MeshChoice::selected));
+    const bool compare=ImGui::Button("Compare rigs");
+    ImGui::SameLine();
+    const bool preview=ImGui::Button("Preview fit");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    // Complete all ImGui scopes before doing I/O or reporting invalid input.
+    if (undo) {undo_blend(s,tool);return;}
+    if (choose || compare || preview) {
+        Json options={{"mode",fit_by_bones?"bones":"calibrated"},{"inspect",compare},
+                      {"source_materials",source_materials},{"keep_weights",keep_target_weights},{"fold_poses",fold_poses}};
+        if (!transfer_source.empty()) options["source"]=utf8(transfer_source);
+        if (!transfer_reference.empty()) options["reference"]=utf8(transfer_reference);
+        if (choose) {
+            options["mode"]="bones"; // Listing does not require a calibration.
+            const auto active=s.imported_->root/path(s.imported_->model);
+            const auto job=wardrobe_transfer_request(s.project_directory_/"assets",s.character_path_,active,graft_base,options);
+            const auto src=read(path(field(job,"source"))),dst=read(active);
+            const auto& mapping=job.at("sections");
+            const auto& sections=dst.at("submeshes");
+            const auto protected_count=dst.value("studio_gnm",false)?5u:0u;
+            if (sections.size()<protected_count || sections.size()>512 || src.at("submeshes").size()>512)
+                throw std::runtime_error("Invalid number of mesh sections.");
+            target_sections.clear();
+            for (std::size_t i=0;i<sections.size()-protected_count;++i)
+                target_sections.push_back(field(sections.at(i),"name"));
+            transfer_sections.clear();
+            for (const auto& row:src.at("submeshes")) {
+                const auto name=field(row,"name");
+                transfer_sections.push_back({name,field(mapping,name.c_str()),mapping.empty()?name.starts_with("cloth_"):mapping.contains(name)});
+            }
+            transfer_report.clear();
+        } else {
+            for (const auto& row:transfer_sections) if (row.selected)
+                options["sections"][row.source]=row.target.empty()?Json(nullptr):Json(row.target);
+            (void)fit_target(s,options);
+        }
+    }
+    if (!transfer_report.contains("joints")) return;
+    const auto& r=transfer_report;
+    ImGui::Text("Bones   %d to %d    /    %d shared",r.value("source_bones",0),r.value("target_bones",0),r.value("common",0));
+    ImGui::Text("Changed   %d parents   %d local   %d bind",r.value("changed_parents",0),
+                r.value("changed_locals",0),r.value("changed_inverse",0));
+    if (ImGui::TreeNode("Bind differences")) {
+        for (auto& j:r.at("joints")) {
+            ImGui::TextWrapped("%s   local %.5g   inverse %.5g",field(j,"name").c_str(),j.value("local",0.),j.value("inverse_bind",0.));
+            if (j.at("source_parent")!=j.at("target_parent"))
+                ImGui::TextWrapped("%s to %s",field(j,"source_parent").c_str(),field(j,"target_parent").c_str());
+        }
+        for (auto key:{"source_only","target_only"}) {
+            ImGui::TextDisabled("%s",key==std::string_view("source_only")?"Source only":"Target only");
+            for (const auto& name:r.at(key)) ImGui::TextWrapped("%s",name.get_ref<const std::string&>().c_str());
+        }
+        ImGui::TreePop();
+    }
+    for (const auto& row:r.at("sections")) {
+        ImGui::TextWrapped("%s to %s",field(row,"source").c_str(),field(row,"target").c_str());
+        ImGui::TextDisabled("Seam %.3f mm   /   edge %.1f mm",row.value("seam_mm",0.),row.value("longest_edge_mm",0.));
+        ImGui::TextDisabled("Across center %d   /   side swaps %d",row.value("center_crossings",0),row.value("side_swaps",0));
+        if (row.contains("fold_fit")) {
+            const auto& stats=row.at("fold_fit");
+            ImGui::TextWrapped("%s",field(stats,"status").c_str());
+            ImGui::Text("Adjusted points   %d",stats.value("adjusted",0));
+            if (ImGui::TreeNode(row.at("source").get_ref<const std::string&>().c_str(),"Pose checks")) {
+                for (const auto& pose:stats.at("poses")) {
+                    ImGui::TextWrapped("%s",field(pose,"label").c_str());
+                    const auto& a=pose.at("before");
+                    const auto& b=pose.at("after");
+                    ImGui::Text("Outside flips   %d to %d",a.value("outer",0),b.value("outer",0));
+                    ImGui::Text("Lining flips    %d to %d",a.value("lining",0),b.value("lining",0));
+                    ImGui::Text("Edge   %.1f to %.1f mm",a.value("edge_mm",0.),b.value("edge_mm",0.));
+                    ImGui::Text("Stretch   %.2fx to %.2fx",a.value("peak",0.),b.value("peak",0.));
+                    if (a.contains("contacts") && b.contains("contacts")) {
+                        const auto& old=a.at("contacts");
+                        const auto& next=b.at("contacts");
+                        ImGui::TextDisabled("Other mesh crossings");
+                        ImGui::Text("Outside   %d to %d",old.value("outer",0),next.value("outer",0));
+                        ImGui::Text("Lining    %d to %d",old.value("lining",0),next.value("lining",0));
+                        ImGui::Text("Rim       %d to %d",old.value("rim",0),next.value("rim",0));
+                        if (old.contains("self_pairs") && next.contains("self_pairs")) {
+                            const auto& start=old.at("self_pairs");
+                            const auto& end=next.at("self_pairs");
+                            static constexpr const char* labels[]={"Outer/outer","Outer/lining","Outer/rim",
+                                                                  "Lining/lining","Lining/rim","Rim/rim"};
+                            if (start.size()==std::size(labels) && end.size()==std::size(labels)) {
+                                ImGui::TextDisabled("Self-intersection pairs");
+                                for (std::size_t i=0;i<std::size(labels);++i)
+                                    ImGui::Text("%s   %d to %d",labels[i],start.at(i).get<int>(),end.at(i).get<int>());
+                            }
+                        }
+                    }
+                }
+                ImGui::TextWrapped("Flips measure local shell orientation. Inspect contacts on the actual animation.");
+                ImGui::TreePop();
+            }
+        }
+    }
+    ImGui::TextWrapped("Only bind geometry and weights transfer. Preview target animations before saving.");
+}
+
 void StudioMotion::blender_panel(CharacterStudioShell& s,ICharacterStudioTool& tool) {
     try {
+        transfer_panel(s,tool);
         const auto linked = field(source,"blend");
         const auto src = s.project_directory_/path(linked);
         if (has_body) {
@@ -2628,6 +2937,7 @@ StudioMotion::Json StudioMotion::summary(const CharacterStudioShell& s) const {
         {"face_takes",s.package_.face_takes.size()},
         {"generation_seconds",generating() ? process->elapsed_seconds() : 0.0},
         {"error",last_error},{"notice",notice},{"output",utf8(last_export)},
+        {"publication",publication},{"transfer",transfer_report},
         {"source",source},{"asset",s.preview_model_rel_},{"generate_enabled",enabled && !hint},
         {"generation_hint",hint ? hint : ""},
         {"device",device},{"ready",ready},{"model_error",model_error},{"kimodo",generation("generate")},{"layout",s.four_views_ ? 4 : 1},

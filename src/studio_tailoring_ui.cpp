@@ -84,6 +84,10 @@ void StudioTailoring::start(Pattern p,const Garment* resume) {
     manual_.clear();
     auto_.clear();
     if (resume && resume->hand_weights) manual_=resume->skin;
+    corrected_=true;
+    samples_={};
+    for (const auto& g:outfit) samples_.at(g.pattern.slot)=g.drapes;
+    samples_.at(p.slot)=resume?resume->drapes:Drapes{};
     joint_=sim.body().soma?0:1;
     pattern=std::move(p);
     refresh_atlas_=true;
@@ -110,10 +114,11 @@ Outfit StudioTailoring::finish(Result result) const {
         if (!manual_.empty()) replace(out,Garment{pattern,sim.sheet(),manual_,true});
         else replace(out,sim.bake(pattern));
     }
+    for (auto& g:out) g.drapes=samples_.at(g.pattern.slot);
     return out;
 }
 void StudioTailoring::remember() {
-    if (!change_) change_=Snapshot{pattern,sim.sheet(),manual_};
+    if (!change_) change_=Snapshot{pattern,sim.sheet(),manual_,samples_};
 }
 void StudioTailoring::abort(const std::string& message) {
     fit_mode();
@@ -121,6 +126,7 @@ void StudioTailoring::abort(const std::string& message) {
     if (change_) {
         pattern=std::move(change_->pattern);
         manual_=std::move(change_->manual);
+        samples_=std::move(change_->samples);
         Garment g{pattern,std::move(change_->sheet),{}};
         sim.layers(outfit,pattern.slot);
         sim.reset(pattern,&g);
@@ -142,6 +148,7 @@ void StudioTailoring::commit(bool rebuild,bool preserve) {
             sim.layers(outfit,pattern.slot);
             refresh_atlas_=true;
         }
+        if (rebuild || pattern.slot!=change_->pattern.slot) samples_.at(pattern.slot).clear();
         if (rebuild) {
             manual_=sim.recut(pattern,change_->pattern,change_->sheet,change_->manual,preserve);
             refresh_atlas_=true;
@@ -172,10 +179,11 @@ void StudioTailoring::history(bool back) {
     auto& source=back?undo_:redo_;
     auto& dest=back?redo_:undo_;
     if (source.empty() || change_) return;
-    dest.push_back({pattern,sim.sheet(),manual_});
+    dest.push_back({pattern,sim.sheet(),manual_,samples_});
     report_.reset();
     pattern=std::move(source.back().pattern);
     manual_=std::move(source.back().manual);
+    samples_=std::move(source.back().samples);
     auto_.clear();
     refresh_atlas_=true;
     Garment g{pattern,std::move(source.back().sheet),{}};
@@ -332,7 +340,11 @@ StudioTailoring::Result StudioTailoring::draw(float seconds) {
             }
             same();
         }
-        if (toggle_button("Skin only",!physical_)) {physical_=false;retest(false);} same();
+        if (toggle_button("Skin only",!physical_ && !corrected())) {physical_=corrected_=false;retest(false);} same();
+        if (!samples().empty()) {
+            if (toggle_button("Baked poses",corrected())) {physical_=false;corrected_=true;retest(false);}
+            same();
+        }
         if (toggle_button("Cloth",physical_)) {physical_=true;retest(false);} same();
         if (toggle_button("Weights",heat_)) {heat_=!heat_;strain_=thickness_map_=false;} same();
         ImGui::Checkbox("Mesh",&wire_);same();
@@ -466,6 +478,18 @@ void StudioTailoring::inspector() {
         ImGui::EndCombo();
     }
     if (find(outfit,pattern.slot)) ImGui::TextDisabled("Bake replaces the %s item.",slots[pattern.slot]);
+    if (sim.body().soma) {
+        if (!samples().empty())
+            ImGui::TextWrapped("Captured folds need animation tracks. Include a take or pose clips to test them on the saved model.");
+        if (ImGui::Checkbox("Keep full body",&bake_options.full_body)) dirty=true;
+        ImGui::SetItemTooltip("Retain all skin triangles under clothing when baking. Fit tests always use the full body.");
+        if (ImGui::Checkbox("Include pose test clips",&bake_options.pose_clips)) dirty=true;
+        ImGui::SetItemTooltip("Add bind-to-pose and return clips for captured drapes to the published model.");
+        if (!clip_.name.empty()) {
+            if (ImGui::Checkbox("Include selected animation",&include_motion)) dirty=true;
+            ImGui::SetItemTooltip("Save %s with the character. Cloth tracks are generated at export.",clip_.name.c_str());
+        }
+    }
     report_controls();
     ImGui::Separator();
     title("PATTERN PIECES");
@@ -1388,7 +1412,7 @@ void StudioTailoring::fitting(ImVec2 size) {
         }
     }
     }
-    d.AddText(screen(tl+V2(12,9)),ink,testing_?(physical_?"3D   /   CLOTH PREVIEW":"3D   /   SKIN PREVIEW"):"3D   /   FITTING");
+    d.AddText(screen(tl+V2(12,9)),ink,testing_?(physical_?"3D   /   CLOTH PREVIEW":corrected()?"3D   /   BAKED POSES":"3D   /   SKIN PREVIEW"):"3D   /   FITTING");
     if (heat_) {
         d.AddText({tl.x+14,br.y-30},ink,sim.body().rig.bones[joint_].name.c_str());
     } else if (thickness_map_) {

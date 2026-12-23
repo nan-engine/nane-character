@@ -3505,10 +3505,12 @@ void CharacterStudioShell::process_mcp_commands(
                 {{"name", "get_character_summary"}, {"description", "Inspect current character metadata & stats"}},
                 StudioSoma::tool_schema(),
                 groom_schema(),
-                {{"name","tailoring"},{"description","Fit cloth on a template or GNM Body. Actions include open, pattern, recut, fabric, step, grab, pin, pose, weights, learn, fit, bake, remove, cancel, state. Use fabric to set a preset or properties on the current cut (optional panel index). Thickness, lining, fill and quilt pitch in metres, ease as a fraction. Use pose with drape and steps for Bind, Sitting, Arms up, Step, Squat or an animation clip and time. Paint a bone at point via Set/Add/Erase/Smooth or learn weights from a drape. Use material for GNM tint or fabric, slot 0 upper, 1 lower, 2 outer."},
+                {{"name","tailoring"},{"description","Fit cloth on a template or GNM Body. Actions include open, pattern, recut, fabric, step, grab, pin, pose, weights, learn, capture, refine, remove_capture, fit, bake, remove, cancel, state. Use fabric to set a preset or properties on the current cut (optional panel index). Thickness, lining, fill and quilt pitch in metres, ease as a fraction. Use pose with drape and steps for Bind, Sitting, Arms up, Step, Squat or an animation clip and time. Paint a bone at point via Set/Add/Erase/Smooth or learn weights from a drape. Capture settled cloth to keep pose shapes and lower layers. Use pose with drape=false and corrected=true to inspect them. Use refine at an intermediate blend to project a corrected drape or remove_capture with a sample index. Bake options for GNM Body include full_body, pose_clips and include_clip for the selected animation. Use material for GNM tint or fabric, slot 0 upper, 1 lower, 2 outer."},
                   {"inputSchema",{{"type","object"},{"properties",{{"action",{{"type","string"}}},
                     {"fabric",{{"type","string"}}},{"tint",{{"type","array"},{"minItems",3},{"maxItems",3}}},
                     {"panel",{{"type","integer"},{"minimum",0}}},{"surface",{{"type","boolean"}}},
+                    {"sample",{{"type","integer"},{"minimum",0}}},{"corrected",{{"type","boolean"}}},
+                    {"full_body",{{"type","boolean"}}},{"pose_clips",{{"type","boolean"}}},
                     {"focus",{{"type","array"},{"minItems",3},{"maxItems",3}}},
                     {"thickness",{{"type","number"}}},{"lining",{{"type","number"}}},{"fill",{{"type","number"}}},
                     {"ease",{{"type","number"}}},{"length_ease",{{"type","number"}}},{"quilt",{{"type","number"}}},
@@ -3530,7 +3532,17 @@ void CharacterStudioShell::process_mcp_commands(
                  {"inputSchema",{{"type","object"},{"properties",{{"path",{{"type","string"}}}}},{"required",{"path"}}}}},
                 {{"name","restore_character"},{"description","Restore a character by its exact path from list_project_characters.trash."},
                  {"inputSchema",{{"type","object"},{"properties",{{"path",{{"type","string"}}}}},{"required",{"path"}}}}},
-                {{"name", "animation_state"}, {"description", "Current character clips, Kimodo, viewport and pending task"}},
+                {{"name", "animation_state"}, {"description", "Current character clips, publication, rig comparison, viewport and pending task"}},
+                {{"name","fit_target"},{"description","On a saved target rig, compare a source wardrobe or stage a fitted preview. Set inspect=false to preview, poll animation_state and save_character to publish. Paths are absolute or relative to project assets. Calibrated mode needs a matching reference cut. Bones mode fits joints independently. sections maps source names to destination names."},
+                 {"inputSchema",{{"type","object"},{"properties",{
+                    {"source",{{"type","string"}}},{"reference",{{"type","string"}}},
+                    {"mode",{{"enum",{"calibrated","bones"}}}},{"sections",{{"type","object"}}},
+                    {"source_materials",{{"type","boolean"}}},{"keep_weights",{{"type","boolean"}}},
+                    {"fold_poses",{{"type","array"},{"maxItems",8},
+                        {"description","Optional cloth weight adjustment on the target rig. Supply each label and skin object keyed by bone name, with 12 row-major skin matrix values per bone. [] clears saved poses."},
+                        {"items",{{"type","object"},{"required",{"label","skin"}},
+                            {"properties",{{"label",{{"type","string"}}},{"skin",{{"type","object"}}}}}}}}},
+                    {"inspect",{{"type","boolean"}}},{"reset",{{"type","boolean"}}}}}}}},
                 {{"name", "setup_face_models"}, {"description", "Install or verify the local Google face models"}},
                 {{"name", "edit_gnm_identity"}, {"description", "Edit the current GNM identity. Offsets use head 0-169, eyes 170-172 and teeth 173-252. Poll animation_state."},
                  {"inputSchema", {{"type","object"}, {"properties",{
@@ -3633,7 +3645,13 @@ void CharacterStudioShell::process_mcp_commands(
                 if (!motion_.last_error.empty()) send_err(-32000,motion_.last_error);
                 else send_ok(motion_.summary(*this));
             } catch (const std::exception& e) { send_err(-32000,e.what()); }
+        } else if (call_name == "fit_target") {
+            try {
+                if (motion_.fit_target(*this,call_args)) send_ok(motion_.summary(*this));
+                else send_err(-32000,motion_.last_error);
+            } catch (const std::exception& e) {send_err(-32000,e.what());}
         } else if (call_name == "animation_state") {
+            motion_.refresh_publication(*this);
             send_ok(motion_.summary(*this));
         } else if (call_name == "set_viewport_layout") {
             set_four_views(call_args.contains("layout") && call_args["layout"] == 4);

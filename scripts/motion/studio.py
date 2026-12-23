@@ -207,6 +207,9 @@ def blender(job):
 
 def run(job):
     action = job['action']
+    if action == 'fit_target':
+        from tailor_transfer import transfer
+        return transfer(job)
     if action == 'export_soma':
         return export_soma(job)
     if action == 'body':

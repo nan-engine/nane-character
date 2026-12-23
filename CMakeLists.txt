@@ -61,6 +61,8 @@ add_library(character_studio_authoring STATIC
     src/tailoring_drafts.cpp
     src/tailoring_grading.cpp
     src/tailoring_pose.cpp
+    src/tailoring_shapes.cpp
+    src/tailoring_export.cpp
     src/tailoring_weights.cpp
     src/tailoring_solver.cpp
     src/tailoring_layers.cpp
@@ -139,7 +141,7 @@ if(BUILD_TESTING)
     nane_apply_cxx_warning_flags(nane_soma_tests)
     add_dependencies(nane_soma_tests nane_runtime_assets)
     add_test(NAME nane_soma_tests COMMAND nane_soma_tests "${CMAKE_CURRENT_SOURCE_DIR}/scripts/motion/soma30.json")
-    add_executable(nane_tailoring_tests tests/tailoring_tests.cpp tests/tailoring_editor.cpp
+    add_executable(nane_tailoring_tests tests/tailoring_tests.cpp tests/tailoring_editor.cpp tests/tailoring_playback.cpp
         src/studio_tailoring_ui.cpp src/studio_tailoring_pose.cpp)
     target_link_libraries(nane_tailoring_tests PRIVATE character_studio_authoring nane::studio shell32 comdlg32)
     set_target_properties(nane_tailoring_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

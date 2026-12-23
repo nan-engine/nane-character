@@ -124,16 +124,42 @@ struct TailoringEditorTest {
         room.test_pose(2,.7f,true,true,8);
         room.advance();
         expect(room.active().steps()==1 && room.active().sheet().positions!=original,"Missing preview drape");
+        const auto settled=room.active().shell().positions;
+        room.capture_drape();
+        expect(room.corrected() && room.samples().size()==1 && room.active().steps()==0,
+               "Capturing did not return to the baked preview");
+        for (Id i=0;i<settled.size();++i)
+            expect(glm::length(settled[i]-room.active().shell().positions[i])<.00001f,
+                   "The captured exterior, lining or rim changed");
+        room.history(true);
+        expect(room.samples().empty(),"Undo did not remove the capture");
+        room.history(false);
+        expect(room.corrected() && room.samples().size()==1,"Redo lost the capture");
+        room.samples_[1]=room.samples();
+        auto independent=std::make_shared<DrapeSample>(*room.samples().front());
+        independent->label="different take";
+        room.samples_[1].push_back(independent);
+        room.remove_drape(0,false);
+        expect(room.samples().empty() && room.samples_[1].size()==2,"Local removal lost a lower layer");
+        room.history(true);
+        room.remove_drape(0);
+        expect(room.samples().empty() && room.samples_[1].size()==1 && room.samples_[1].front()==independent,
+               "Removing a capture set lost an independent key");
+        room.history(true);
+        expect(room.samples_[1].size()==2,"Undo lost a supporting capture");
         auto item=room.finish(StudioTailoring::Result::bake).front();
         expect(item.sheet.positions==original && item.hand_weights && item.skin==changed,"Baked the posed mesh");
         room.start(item.pattern,&item);
-        expect(!room.testing() && room.weights()==changed,"Reopening lost animation weights");
+        expect(!room.testing() && room.weights()==changed && room.samples().size()==1,
+               "Reopening lost animation weights or a capture");
         auto edited=room.pattern;
         edited.panels[0].rings[0][4].x+=.005f;
         room.recut(edited);
+        expect(room.samples().empty(),"A recut kept incompatible poses");
         expect(room.manual() && room.weights().size()==room.sim.sheet().points.size(),"Recut did not remap weights");
         room.history(true);
         expect(room.weights()==changed && room.weights()[sample]==item.skin[sample],"Undo recut lost weights");
+        expect(room.samples().size()==1,"Undo recut lost captures");
         auto extended=room.pattern;
         auto extra=draft(room.sim.body(),5).panels.front();
         extra.name="Pocket trial";

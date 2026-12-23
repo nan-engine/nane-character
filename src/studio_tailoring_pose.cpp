@@ -43,6 +43,7 @@ void StudioTailoring::clip(const AnimationClip& source,float time) {
 }
 
 void StudioTailoring::fit_mode() {
+    learn_report_.reset();
     report_.reset();
     if (!testing_) return;
     testing_=heat_=physical_=stroke_=false;
@@ -58,12 +59,17 @@ void StudioTailoring::fit_mode() {
     blend_=1;
 }
 void StudioTailoring::retest(bool focus) {
+    learn_report_.reset();
     report_.reset();
     if (!testing_) return;
     const auto& body=sim.body();
-    Garment g{pattern,sim.sheet(),weights(),manual()};
+    Garment g{pattern,sim.sheet(),weights(),manual(),samples()};
     const auto prepare=[&](std::span<const glm::mat4> motion) {
-        preview_.pose(body,g,outfit,pose_,blend_,physical_,active_pattern_,motion,spread_);
+        if (corrected()) {
+            auto composed=outfit;
+            for (auto& garment:composed) garment.drapes=samples_.at(garment.pattern.slot);
+            preview_.pose(body,g,composed,pose_,blend_,false,active_pattern_,motion,spread_,true);
+        } else preview_.pose(body,g,outfit,pose_,blend_,physical_,active_pattern_,motion,spread_);
         layers_.clear();
         if (!physical_) return;
         // Preserve the original offsets in the draw buffer even if the
@@ -144,6 +150,7 @@ void StudioTailoring::advance() {
     } else {
         auto_.clear();
         sim.step(pattern);
+        samples_.at(pattern.slot).clear();
         dirty=true;
     }
 }
@@ -178,12 +185,126 @@ void StudioTailoring::reset_weights() {
 void StudioTailoring::learn_weights(float factor) {
     if (!testing_ || !physical_ || stroke_ || pose_==0)
         throw std::runtime_error("Run Cloth on a bent pose first.");
-    auto skin=preview_.learn(sim,weights(),factor);
+    LearnReport result;
+    auto skin=preview_.learn(sim,weights(),factor,&result.weights,samples());
+    result.cloth=preview_.inspect();
+    const auto target=preview_.sheet().positions;
+    const auto& rest=sim.sheet();
+    const auto& original=weights();
+    result.panels.resize(pattern.panels.size());
+    {
+        Simulation before;
+        Pattern posed;
+        // A sampled clip already includes the arm spread in motion().
+        before.pose(sim.body(),{pattern,rest,original,manual()},outfit,pose_,blend_,false,posed,
+                    preview_.motion(),pose_==clip_pose?0.f:spread_);
+        result.before=before.inspect();
+        for (Id i=0;i<rest.points.size();++i) {
+            const auto diff=1000.f*(target[i]-before.sheet().positions[i]);
+            auto& p=result.panels[rest.points[i].panel];
+            ++p.points;
+            p.changed+=skin[i]!=original[i];
+            p.before_mm+=glm::dot(diff,diff);
+        }
+    }
+    physical_=corrected_=false;
+    if (result.weights.changed) {
+        remember();
+        manual_=std::move(skin);
+        save_stroke();
+    } else retest(false);
+    result.after=check();
+    for (Id i=0;i<rest.points.size();++i) {
+        const auto diff=1000.f*(target[i]-preview_.sheet().positions[i]);
+        auto& p=result.panels[rest.points[i].panel];
+        p.after_mm+=glm::dot(diff,diff);
+        p.worst_mm=std::max(p.worst_mm,glm::length(diff));
+    }
+    for (auto& p:result.panels) if (p.points) {
+        p.before_mm=std::sqrt(p.before_mm/float(p.points));
+        p.after_mm=std::sqrt(p.after_mm/float(p.points));
+    }
+    learn_report_=std::move(result);
+}
+void StudioTailoring::capture_drape(bool refine) {
+    if (!testing_ || stroke_ || pose_==0 || (refine?!corrected():!physical_ || !preview_.steps()))
+        throw std::runtime_error("Capture settled Cloth or refine a saved transition on a bent pose.");
+    const auto label=pose_==clip_pose?clip_.name+" @ "+std::to_string(time_)+" s":
+        std::string(poses[pose_])+" "+std::to_string(int(std::round(blend_*100)))+"%";
+    auto updated=samples_;
+    const auto capture=[&](Id slot,const Simulation& fit,std::span<const FoldTurn> turns={}) {
+        save_drape(updated.at(slot),sim.body().rig,fit.sheet(),fit.motion(),label,pose_==clip_pose?time_:-1.f,turns);
+    };
+    // A thick outer garment is supported by the moving lower layers.
+    // Record their settled geometry in the same undo operation.
+    if (refine) {
+        const auto mix=drape_mix(samples(),sim.body().rig,preview_.motion());
+        const auto strongest=*std::ranges::max_element(mix);
+        if (strongest<=.00001f || strongest>=.99999f)
+            throw std::runtime_error("Choose an angle between captured poses or capture a new Cloth fit.");
+        auto composed=outfit;
+        replace(composed,{pattern,sim.sheet(),weights(),manual(),samples()});
+        for (auto& item:composed) item.drapes=updated.at(item.pattern.slot);
+        for (Id slot:{1u,0u,2u}) for (auto& item:composed) {
+            if (item.pattern.slot!=slot || (slot!=pattern.slot && !below(slot,pattern.slot))) continue;
+            // Open sharp bends enough to rotate the thickness vector on
+            // either side of this key. A tight seam may have no extra room.
+            bool fitted=false;
+            for (const auto [margin,project_only]:{std::pair{.06f,true},std::pair{.12f,false},
+                                                 std::pair{.06f,false},std::pair{0.f,false}}) {
+                Simulation fit;
+                Pattern active;
+                fit.pose(sim.body(),item,composed,pose_,blend_,false,active,preview_.motion(),
+                         pose_==clip_pose?0.f:spread_,true);
+                fit.refold(margin,project_only);
+                const auto r=fit.inspect();
+                if (r.shell_body_faces || r.shell_support_faces || r.depth_mm>1 || r.shell_crossings) continue;
+                const auto turns=fit.guide_folds(item);
+                capture(slot,fit,turns);
+                fitted=true;
+                break;
+            }
+            if (!fitted) throw std::runtime_error("This transition needs a full Cloth fit. Settle it and capture the drape.");
+            item.drapes=updated.at(slot);
+        }
+    } else {
+        for (const auto& layer:layers_) capture(layer.cut.slot,layer.fit);
+        capture(pattern.slot,preview_);
+    }
+    // A singular skin transform can make a capture unrepresentable.
+    // Check every affected layer before changing undo or leaving Cloth.
+    for (Id slot=0;slot<updated.size();++slot) {
+        if (updated[slot]==samples_[slot]) continue;
+        const auto verify=[&](const Garment& g) {
+            ClothShell shell;
+            shell.build(g.pattern,g.sheet);
+            for (const auto& d:updated[slot])
+                if (std::ranges::find(samples_[slot],d)==samples_[slot].end())
+                    (void)drape_delta(g,shell,*d);
+        };
+        if (slot==pattern.slot) verify({pattern,sim.sheet(),weights(),manual()});
+        else if (const auto* g=find(outfit,slot)) verify(*g);
+    }
     remember();
-    manual_=std::move(skin);
+    samples_=std::move(updated);
+    corrected_=true;
     physical_=false;
     save_stroke();
     (void)check();
+}
+void StudioTailoring::remove_drape(Id index,bool with_layers) {
+    auto& saved=samples_.at(pattern.slot);
+    if (stroke_ || index>=saved.size()) throw std::runtime_error("Choose a saved drape first.");
+    remember();
+    // One capture on an outer layer can also fill the inner libraries.
+    // Free matching keys together so the next capture has room on every layer.
+    if (with_layers) for (Id slot=0;slot<samples_.size();++slot) if (below(slot,pattern.slot))
+        std::erase_if(samples_[slot],[&](const auto& sample) {
+            return sample->motion==saved[index]->motion && sample->label==saved[index]->label &&
+                   sample->time_seconds==saved[index]->time_seconds;
+        });
+    saved.erase(saved.begin()+index);
+    save_stroke();
 }
 const FitReport& StudioTailoring::check() {
     play=false;
@@ -195,9 +316,49 @@ void StudioTailoring::report_controls() {
     ImGui::SetItemTooltip("Thickness after compression, including the lining and fill. Hover over the cloth in 3D to measure it.");
     if (ImGui::Button("Check clipping")) (void)check();
     ImGui::SetItemTooltip("Red points lie over 1 mm inside the body. Pink rings mark crossings with skin, a lower layer or the seat. Amber marks self-intersections.");
+    if (learn_report_) {
+        const auto& r=*learn_report_;
+        const auto& w=r.weights;
+        ImGui::SeparatorText("Weight fit");
+        if (ImGui::BeginTable("fit-difference",4,ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)) {
+            for (auto label:{"Test","Before","Cloth","Weights"}) ImGui::TableSetupColumn(label);
+            ImGui::TableHeadersRow();
+            const auto row=[&](const char* label,auto field,const char* format) {
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(label);
+                for (const auto* state:{&r.before,&r.cloth,&r.after}) {
+                    ImGui::TableNextColumn();
+                    ImGui::Text(format,state->*field);
+                }
+            };
+            row("Skin mm",&FitReport::depth_mm,"%.2f");
+            row("Under mm",&FitReport::under_depth_mm,"%.2f");
+            row("Body",&FitReport::shell_body_faces,"%u");
+            row("Layers",&FitReport::shell_support_faces,"%u");
+            row("Folds",&FitReport::shell_crossings,"%u");
+            ImGui::EndTable();
+        }
+        ImGui::Text("%u / %u changed   /   %u poses",w.changed,w.points,w.poses);
+        ImGui::Text("Single bone %.1f%%   /   expanded %u",100.f*float(w.single)/float(w.points),w.expanded);
+        ImGui::TextDisabled("Near-rigid %u   /   other drapes %u",w.near_rigid,w.examples);
+        ImGui::SetItemTooltip("Near-rigid counts points with one influence above 0.01 percent.");
+        if (ImGui::TreeNode("Limits & panel errors")) {
+            ImGui::Text("%u rejected   /   %u reduced",w.rejected,w.limited);
+            constexpr std::array labels{"Single bone","Target out of reach","Body","Lower layer or seat",
+                                         "Fold","Stretch","Unverified"};
+            for (Id i=0;i<labels.size();++i) if (w.reasons[i]) ImGui::BulletText("%s   %u",labels[i],w.reasons[i]);
+            ImGui::TextWrapped("A point can hit multiple limits. RMS distance to Cloth in mm, before and after.");
+            for (Id i=0;i<r.panels.size();++i) {
+                const auto& panel=r.panels[i];
+                ImGui::Text("%s   %u / %u",pattern.panels[i].name.c_str(),panel.changed,panel.points);
+                ImGui::TextDisabled("%.2f -> %.2f mm   /   max %.2f",panel.before_mm,panel.after_mm,panel.worst_mm);
+            }
+            ImGui::TreePop();
+        }
+        ImGui::Separator();
+    }
     if (!report_) return;
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Clear")) {report_.reset();return;}
+    if (!learn_report_) ImGui::SameLine();
+    if (ImGui::SmallButton("Clear")) {report_.reset();learn_report_.reset();return;}
     const auto& report=*report_;
     if (report.markers.empty()) ImGui::TextColored({.44f,.83f,.63f,1},"No body hits deeper than 1 mm");
     else {
@@ -211,9 +372,21 @@ void StudioTailoring::report_controls() {
     }
     ImGui::TextDisabled("Stretch    p95 %.1f%%    peak %.1f%%",100*report.p95_strain,
                         100.f * *std::ranges::max_element(active().strain()));
-    if (report.hand_crossings) {
-        ImGui::TextColored({1,.7f,.34f,1},"Hand crosses body   %u faces",report.hand_crossings);
-        ImGui::TextWrapped("The pose itself overlaps. Try Arm spread to inspect the cloth with more space.");
+    const auto& peak=report.peak;
+    if (peak.ratio>0 && ImGui::TreeNode("Most stretched edge")) {
+        ImGui::Text("%s   /   %s",pattern.panels[peak.panel].name.c_str(),peak.seam?"seam":"panel");
+        ImGui::Text("Link %u   /   points %u, %u",peak.link,peak.a,peak.b);
+        ImGui::Text("Rest %.2f mm   /   now %.2f mm",1000*peak.rest,1000*peak.length);
+        if (ImGui::SmallButton("Focus edge")) {
+            const auto& x=active().sheet().positions;
+            focus_=.5f*(x[peak.a]+x[peak.b]);
+            scale_=3.7f;
+        }
+        ImGui::TreePop();
+    }
+    if (report.hand_crossings || report.arm_crossings) {
+        ImGui::TextColored({1,.7f,.34f,1},"Body overlap   arm %u   hand %u",report.arm_crossings,report.hand_crossings);
+        ImGui::TextWrapped("These skin faces pass through the body before cloth is added. Check the retarget or try Arm spread in this preview.");
     }
     if (report.seat_gap_mm)
         ImGui::Text("Seat clearance    %.1f mm",*report.seat_gap_mm);
@@ -229,6 +402,9 @@ void StudioTailoring::report_controls() {
     }
     if (report.shell_crossings) {
         ImGui::TextColored({1,.73f,.36f,1},"Cloth crossings    %u pairs",report.shell_crossings);
+        const auto& p=report.shell_pairs;
+        ImGui::Text("Outer pair %u   /   outer, lining %u",p[0],p[1]);
+        ImGui::Text("Lining pair %u   /   with rim %u",p[3],p[2]+p[4]+p[5]);
         if (ImGui::SmallButton("Focus crossing")) {
             focus_=active().sheet().positions[report.folds.front()];
             scale_=3.7f;
@@ -307,12 +483,38 @@ void StudioTailoring::pose_controls() {
     if (physical_) {
         ImGui::Text("Cloth   %u steps    %.3f m/s",preview_.steps(),preview_.speed());
         ImGui::TextWrapped("Gravity, seams and contacts are active. Use Skin only to see the baked rig without corrections.");
+    } else if (corrected()) {
+        ImGui::TextWrapped("Baked poses blend captured folds using joint angles. Cloth is off.");
+        if (pose_ && ImGui::Button("Refine in-between")) {
+            try {capture_drape(true);error.clear();} catch (const std::exception& e) {error=e.what();}
+        }
+        ImGui::SetItemTooltip("Add an intermediate sample by reprojecting the lining and fill at the current angle.");
     } else ImGui::TextWrapped("Skin only shows the four bone influences used by the baked mesh. Switch to Cloth to settle folds.");
+    if (!samples().empty() && ImGui::TreeNode("Captured poses","Captured poses   %zu / %u",samples().size(),max_drapes)) {
+        const auto mix=corrected()?drape_mix(samples(),sim.body().rig,preview_.motion()):PoseMix{};
+        for (Id i=0;i<samples().size();++i) {
+            ImGui::PushID(int(i));
+            const bool erase=ImGui::SmallButton("Remove");
+            ImGui::SetItemTooltip("Remove this pose and its matching lower layers. Hold Shift to remove it only here.");
+            ImGui::SameLine();
+            ImGui::Text("%s   %.0f%%",samples()[i]->label.c_str(),mix[i]*100);
+            ImGui::PopID();
+            if (erase) {remove_drape(i,!ImGui::GetIO().KeyShift);break;}
+        }
+        ImGui::TextWrapped("Refitting in bind or changing the cut clears this garment's captures.");
+        ImGui::TreePop();
+    }
     report_controls();
     if (physical_ && pose_!=0) {
         ImGui::BeginDisabled(!preview_.steps() || stroke_);
-        if (ImGui::Button("Fit weights to drape")) learn_weights(learn_strength_);
-        ImGui::SetItemTooltip("Approximate this drape with existing joint weights and switch to Skin only. Recheck other poses. Undo restores the previous weights.");
+        if (ImGui::Button("Capture drape")) {
+            try {capture_drape();error.clear();} catch (const std::exception& e) {error=e.what();}
+        }
+        ImGui::SetItemTooltip("Save this pose including the layers below. Bake to use these shapes with exported clips. Repeating a pose replaces it.");
+        if (ImGui::Button("Fit weights to drape")) {
+            try {learn_weights(learn_strength_);error.clear();} catch (const std::exception& e) {error=e.what();}
+        }
+        ImGui::SetItemTooltip("Fit weights across test poses and compare against Cloth. Use Capture drape to retain folds that bones cannot reach.");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(-1);
         ImGui::SliderFloat("##learn",&learn_strength_,.05f,1.f,"Mix %.2f",ImGuiSliderFlags_AlwaysClamp);
@@ -390,6 +592,7 @@ void StudioTailoring::pose_controls() {
         ImGui::EndDisabled();
     }
     ImGui::Separator();
-    ImGui::TextWrapped("Bake stores the bind fit and edited weights. This test pose stays in Tailor.");
+    ImGui::TextWrapped(samples().empty()?"Bake stores the bind fit and weights. Capture a drape to keep its folds.":
+        "Bake stores the bind fit, weights and captured folds. Save the character to update the game model.");
 }
 } // namespace nane

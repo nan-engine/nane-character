@@ -1,5 +1,6 @@
 #include "character_package.hpp"
 #include "imported_character.hpp"
+#include "tailoring_export.hpp"
 #include "character_paint_projection.hpp"
 
 #include "character_strand_groom.hpp"
@@ -7120,7 +7121,7 @@ static bool cook_character_package(
     }
     auto baked_textures = bake_character_textures(
         pkg, mesh, options.texture_resolution);
-    prepare_character_game_mesh(mesh, baked_textures, pkg.body.detail_tier);
+    prepare_character_game_mesh(mesh, baked_textures, pkg.body.detail_tier, pkg.tailored);
 
     CharacterHeadBinding head;
     const auto first_head_part = mesh.submeshes.size();
@@ -7154,8 +7155,13 @@ static bool cook_character_package(
             }
         } catch (const std::exception& e) {error=std::string("Hair bake failed: ")+e.what();return false;}
     }
+    const bool has_face_morphs=!head.morphs.empty();
+    tailoring::DrapeBake drapes;
+    try {drapes.prepare(mesh,head.morphs,pkg.tailored);}
+    catch (const std::exception& e) {error=std::string("Cloth bake failed: ")+e.what();return false;}
+    const auto morph_file=has_face_morphs?"mesh/head.nanemorph":"mesh/cloth.nanemorph";
     if (!head.morphs.empty()) {
-        if (!write_bytes_file_atomic(staging_dir / "mesh" / "head.nanemorph", head.morphs, error)) return false;
+        if (!write_bytes_file_atomic((staging_dir / morph_file).make_preferred(), head.morphs, error)) return false;
         ++report.cooked_file_count;
     }
 
@@ -7397,6 +7403,8 @@ static bool cook_character_package(
                 it->translations = {{0.F, glm::vec3(c.value, 0.F, 0.F)}};
             }
         }
+        try {drapes.drive(clip);}
+        catch (const std::exception& e) {error=std::string("Cloth animation failed: ")+e.what();return false;}
         const auto clip_index = anims_array.size();
         const std::string clip_slug = clip_index < first_face_clip ? sanitize_character_slug(clip.name)
             : "face_take_" + std::to_string(clip_index - first_face_clip + 1);
@@ -7485,7 +7493,7 @@ static bool cook_character_package(
         model_json["attribution"] = "Facial form, relief and portrait mapping adapted from Infinite, 3D Head Scan by Lee Perry-Smith, "
             "https://www.triplegangers.com/ (CC BY 3.0, https://creativecommons.org/licenses/by/3.0/).";
     }
-    if (!head.morphs.empty()) {
+    if (has_face_morphs) {
         const auto dir = executable_directory();
         const auto license = dir ? read_template_extension(*dir / "character_studio/LICENSES/GOOGLE_GNM.txt")
                                  : std::vector<std::uint8_t>{};
@@ -7493,7 +7501,9 @@ static bool cook_character_package(
         model_json["gnm_attribution"] = "Google GNM v4.0 Head and OpenXR Head, Copyright 2026 Google LLC. "
             "Geometry and expression basis adapted to the Nane body and morph palette.\n" +
             std::string(license.begin(), license.end());
-        model_json["morphs"] = "mesh/head.nanemorph";
+    }
+    if (!head.morphs.empty()) {
+        model_json["morphs"] = morph_file;
         model_json["skinned_lods"] = false;
         model_json["generate_lods"] = false;
     }

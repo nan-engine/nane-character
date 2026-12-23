@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from face_models import progress
-from face_files import child, dependencies, document, pixels
+from face_files import child, dependencies, document, pixels, check_destinations
 from face_portrait import ORIGIN, atlas, smooth, unit
 
 SKIN = np.dtype([('j', '<u2', 4), ('w', '<f4', 4)])
@@ -394,6 +394,85 @@ def fitted_materials(previous, body, parts):
     return root, slots, None if compatible else hair
 
 
+def fitted_attachment(body, head, previous, v, weights, indices, levels, cut, scale):
+    """Retain custom fitted hair and lashes, even if part of the section is animated."""
+    prior = Model(Path(previous).parent.parent/'studio.naneasset.json')
+    # Compare like with like. A new seed may generate a different haircut
+    # even when the previous fitted model used a standard generated shell.
+    old = Model(Path(previous))
+    if np.array_equal(prior.tris(-1), old.tris(-1)):
+        ids = np.unique(old.tris(-1))
+        if np.array_equal(prior.v[ids, 6:8], old.v[ids, 6:8]):
+            return None
+    if (prior.records[:len(body.records)] != body.records or
+            prior.names[len(body.records):] != head.names[3:] or prior.levels != body.levels):
+        raise ValueError('The custom portrait attachment belongs to a different rig.')
+    if not np.array_equal(old.tris(0), head.tris(0)):
+        raise ValueError('The source face topology changed. Refit the custom attachment first.')
+    follow = child(prior.root, prior.doc['morphs'], '.nanemorph', 96 << 20).read_bytes()
+    tag, prefix, count, first = struct.unpack_from('<4sIII', follow)
+    if (tag != b'NMR1' or first != len(body.records) or count != 71 or prefix > len(prior.v)
+            or len(follow) != 16 + 12*prefix*count):
+        raise ValueError('Invalid fitted attachment morphs.')
+    original = [prior.tris(-1, level) for level in range(prior.levels)]
+    ids = np.unique(np.concatenate(original))
+    if len(ids) > 1_000_000 or not len(ids):
+        raise ValueError('Custom attachment exceeds Studio limits.')
+    # The original attachment can have different UVs and many more hair
+    # vertices than the generated shell. Carry its neutral surface with
+    # the change in the scalp and face, keeping every authored skin weight.
+    fit(body, old)
+    anchors = np.unique(old.tris(0))
+    if np.array_equal(old.tris(-1), head.tris(-1)):
+        anchors = np.union1d(anchors, old.tris(-1))
+    anchors = anchors[old.v[anchors, 1] > cut]
+    if len(anchors) < 4:
+        raise ValueError('No matching anchors for the fitted attachment.')
+    source = np.ascontiguousarray(old.v[anchors, :3])
+    delta = head.v[anchors, :3]-source
+    tree = cv2.flann_Index(source, dict(algorithm=1, trees=1))
+    hair = prior.v[ids].copy()
+    for start in range(0, len(hair), 16384):
+        p = hair[start:start+16384, :3]
+        rows, dist2 = tree.knnSearch(np.ascontiguousarray(p), 4, params=dict(checks=-1))
+        if (rows < 0).any() or (rows >= len(anchors)).any():
+            raise ValueError('Missing attachment anchor.')
+        w = 1/(dist2+(.002*scale)**2)
+        w /= w.sum(1, keepdims=True)
+        p += np.einsum('ij,ijk->ik', w, delta[rows])
+    # Rebuild the NMR1 prefix from the actually referenced face and
+    # attachment vertices. UV duplicates and animated lashes stay separate.
+    n = len(head.v)
+    morph_ids = ids[ids < prefix]
+    missing = np.iinfo(np.uint32).max
+    visible = np.zeros(len(v), bool)
+    splits = []
+    offset = 0
+    for level in levels:
+        count = sum(t.size for t in level[:-1])
+        splits.append(indices[offset:offset+count])
+        visible[splits[-1]] = True
+        offset += count + level[-1].size
+    face = np.flatnonzero(visible[:n])
+    torso = np.flatnonzero(visible[n:])+n
+    remap = np.full(len(v), missing, '<u4')
+    remap[face] = np.arange(len(face))
+    remap[torso] = np.arange(len(torso))+len(face)+len(morph_ids)
+    attach = np.full(len(prior.v), missing, '<u4')
+    attach[ids] = np.arange(len(ids))+len(face)
+    attach[ids[len(morph_ids):]] += len(torso)
+    if len(face)+len(ids)+len(torso) > 2_000_000 or (len(face)+len(morph_ids))*71*12+16 > 96 << 20:
+        raise ValueError('Combined fitted portrait exceeds Studio limits.')
+    output = []
+    for level, surface, extra in zip(levels, splits, original):
+        level[-1] = attach[extra]
+        output.extend((remap[surface], level[-1].ravel()))
+    def combine(base, added):
+        return np.concatenate([base[face], added[:len(morph_ids)], base[torso], added[len(morph_ids):]])
+    extra_deltas = np.frombuffer(follow, '<f2', offset=16).reshape(71, prefix, 6)[:, morph_ids]
+    return combine(v, hair), combine(weights, prior.weights[ids]), np.concatenate(output), face, extra_deltas
+
+
 def graft(body, folder, previous=None):
     progress('Fitting the neck to the imported bind pose')
     head = Model(folder/'portrait/head.naneasset.json')
@@ -405,12 +484,23 @@ def graft(body, folder, previous=None):
         raise ValueError('GNM requires a Studio v4 portrait and 71 free control slots.')
     v, weights, indices, levels, parts, y, scale, skin, cut = stitch(body, head)
     fitted = fitted_materials(previous, body, parts)
+    morph_ids, attachment = np.arange(len(y)), None
+    if fitted:
+        custom = fitted_attachment(body, head, previous, v, weights, indices, levels, cut, scale)
+        if custom is not None:
+            v, weights, indices, morph_ids, attachment = custom
+            fitted = fitted[0], fitted[1], None
     doc = body.doc.copy()
+    # Publication owns the link. A bind can carry a prior revision or
+    # a private pending transfer that must not leak into the game file.
+    doc.pop('studio_transfer', None)
     doc.update(mesh='body.nanemesh', skeleton='game.naneskin', materials=[], submeshes=[],
                attribution=(doc.get('attribution', '') + ' ' + head.doc['attribution']).strip(), generate_lods=False)
     doc['geometry'].update(vertex_count=len(v), index_count=len(indices))
     progress('Keeping the original rig, materials and animation files')
-    with (folder/doc['mesh']).open('wb') as f:
+    check_destinations(folder, [doc['mesh'], 'game.naneskin', 'studio.naneskin', 'face.nanemorph',
+                                'game.naneasset.json', 'studio.naneasset.json'])
+    with (folder/doc['mesh']).open('xb') as f:
         f.write(MESH.pack(b'VCRMESH', body.version, 48, len(v), len(indices), len(parts), 0))
         sizes = np.array([[part.size for part in level] for level in levels])
         starts = (np.cumsum(sizes).reshape(sizes.shape)-sizes)
@@ -460,7 +550,7 @@ def graft(body, folder, previous=None):
     for name, records in [('game', body.records), ('studio', body.records + head.records[3:])]:
         header = bytearray(body.header)
         struct.pack_into('<II', header, 12, len(records), len(v))
-        with (folder/(name+'.naneskin')).open('wb') as f:
+        with (folder/(name+'.naneskin')).open('xb') as f:
             f.write(header)
             f.write(b''.join(records))
             weights.tofile(f)
@@ -468,13 +558,16 @@ def graft(body, folder, previous=None):
     data = child(head.root, 'head.nanemorph', '.nanemorph').read_bytes()
     if struct.unpack_from('<4sIII', data) != (b'NMR1', len(y), 71, 3) or len(data) != 16 + 12*len(y)*71:
         raise ValueError('Invalid GNM expression data.')
-    with (folder/'face.nanemorph').open('wb') as f:
-        f.write(struct.pack('<4sIII', b'NMR1', len(y), 71, len(body.names)))
-        fade = smooth(NECK, 1.49, y)[:, None]
-        for channel in np.frombuffer(data, '<f2', offset=16).reshape(71, len(y), 6):
-            out = channel.astype('<f4')*fade
+    with (folder/'face.nanemorph').open('xb') as f:
+        prefix = len(morph_ids)+(attachment.shape[1] if attachment is not None else 0)
+        f.write(struct.pack('<4sIII', b'NMR1', prefix, 71, len(body.names)))
+        fade = smooth(NECK, 1.49, y[morph_ids])[:, None]
+        for i, channel in enumerate(np.frombuffer(data, '<f2', offset=16).reshape(71, len(y), 6)):
+            out = channel[morph_ids].astype('<f4')*fade
             out[:, :3] *= scale
             out.astype('<f2').tofile(f)
+            if attachment is not None:
+                attachment[i].tofile(f)
     doc.update(skeleton='studio.naneskin', morphs='face.nanemorph', studio_gnm=True)
     (folder/'studio.naneasset.json').write_text(json.dumps(doc, indent=2), encoding='utf8')
 

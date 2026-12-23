@@ -4,7 +4,7 @@ from pathlib import Path
 import struct
 import numpy as np
 import face_identity
-from face_files import document, child, dependencies
+from face_files import document, child, copy_body_material
 import face_models as models
 import face_portrait as fp
 import cv2
@@ -241,8 +241,7 @@ def body_material(template, tris, uv, previous, params):
         if doc.get('gnm_finish') == 1 and all(
                 np.allclose(old.get(k, BASE_COLOR), params[k]) for k in ('base_top', 'base_bottom')):
             surface = next(item['material'] for item in doc['submeshes'] if item['name']=='surface')
-            dependencies(source.parent,fp.OUT,dict(materials=[surface]))
-            return surface
+            return copy_body_material(source.parent, fp.OUT, surface, 'body_surface')
     # Work in canonical coordinates so the finish follows changes in shape.
     # Lay out the tonal bands before adding a finer, UV-space woven finish.
     xyz, used = fp.atlas(uv, tris, template, 1024)
@@ -278,7 +277,7 @@ def body_material(template, tris, uv, previous, params):
     weave[cv2.resize(used.astype('u1'),(size,size),interpolation=cv2.INTER_NEAREST)==0] = 0
     rgb = cv2.resize(rgb,(size,size)) + 7*weave[:,:,None]
     rough = cv2.resize(rough,(size,size)) + .067*weave
-    return fp.material('surface', [1]*3, 1., rgb, (.24*weave,rough,np.ones_like(rough)))
+    return fp.material('surface', [1]*3, 1., rgb, (.24*weave,rough,np.ones_like(rough)), body=True)
 
 
 def create(job, soma):
@@ -327,7 +326,7 @@ def create(job, soma):
              ('gum', ids[gum], guv, slots['gum']),
              ('eye', ids[eye], .5+(q[eye, :2]+[0., .0011])/.032, slots['eye']),
              hair, ('hands', hand, huv, fp.material('hands', [1]*3, 1., color,
-                                                   (.08*grain,.65+.025*grain,np.ones_like(grain)))),
+                                                   (.08*grain,.65+.025*grain,np.ones_like(grain)), body=True)),
              ('surface', torso, tuv, surface)]
     models.progress('GNM Body   Baking skin and OpenXR animation')
     _, sections_ids, sections, tris, normal = fp.pack_geometry(v, parts, 'body', 0.)
