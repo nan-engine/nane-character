@@ -267,9 +267,7 @@ void StudioSoma::open(CharacterStudioShell& s, const Json& a) {
               "Select a body animation first.");
         label = m.current;
         if (action == "open") {
-            const auto file = m.layers_path();
-            check(!file.empty(), "Select a saved layered take or choose Unbake.");
-            state.doc = soma::read_document(file, rig);
+            state.doc = m.open_layers(s);
             source = m.original;
             for (auto& t : source.tracks)
                 t.bone_index = rig.find_bone_index(t.bone_name);
@@ -278,6 +276,13 @@ void StudioSoma::open(CharacterStudioShell& s, const Json& a) {
             // motion for contact analysis and never mutate the library preview.
             source = m.body_preview(rig, a.value("in_place", false));
             state.doc = soma::unbake(rig, source, m.trimmed_soma(source));
+            if (m.info.value("action", "") == "gemx" && soma::has_contacts(state.doc)) {
+                // The source IK used the actor's legs. Pin recorded contacts
+                // again on the target bind, as editable cleanup settings.
+                auto& cleanup = state.doc.cleanup;
+                cleanup.contact_mode = 1;
+                cleanup.lock = cleanup.placement = 1.f;
+            }
         }
         assign_text(name, a.value("name", std::string(m.title.data())));
     }

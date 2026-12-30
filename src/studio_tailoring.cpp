@@ -125,6 +125,28 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
             room.start(draft(room.sim.body(),Id(style-styles.begin())));
         }
         room.play=false;
+    } else if (action=="footwear") {
+        auto spec=footwear_json(room.pattern.footwear);
+        const auto& fields=j.at("footwear");
+        if (!fields.is_object() || fields.empty()) throw std::runtime_error("Supply footwear settings.");
+        for (const auto& [key,value]:fields.items()) spec.at(key)=value;
+        room.set_footwear(read_footwear(spec));
+    } else if (action=="measure") {
+        if (room.testing() || !room.pattern.block) throw std::runtime_error("Choose an accessory in bind pose.");
+        const auto& values=j.at("dimensions");
+        if (!values.is_object() || values.empty()) throw std::runtime_error("Supply accessory dimensions.");
+        auto dimensions=room.pattern.dimensions;
+        Id count=0,i=0;
+        for (auto m:measures(*room.pattern.block)) {
+            if (values.contains(m.key)) {
+                dimensions[i]=values.at(m.key).get<float>();
+                ++count;
+            }
+            ++i;
+        }
+        if (count!=values.size()) throw std::runtime_error("Unknown measurement.");
+        room.recut(resize_accessory(room.pattern,room.sim.body(),dimensions),false);
+        room.play=false;
     } else if (action=="fabric") {
         if (room.testing()) throw std::runtime_error("Return to fit before changing the fabric.");
         auto p=room.pattern;
@@ -228,6 +250,7 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
         tailoring_.reset();
         return {{"garments",count},{"dirty",true}};
     } else if (action!="state" && action!="step") throw std::runtime_error("Unknown tailoring action.");
+    if (j.contains("wireframe")) room.wireframe(j.at("wireframe").get<bool>());
     if (j.contains("thickness_map")) room.thickness_map(j.at("thickness_map").get<bool>());
     if (j.contains("yaw") || j.contains("pitch") || j.contains("zoom"))
         room.camera(j.value("yaw",12.f),j.value("pitch",3.f),j.value("zoom",1.f));
@@ -266,6 +289,10 @@ Json CharacterStudioShell::tailoring_command(const Json& j) {
                            {"time_seconds",room.samples()[i]->time_seconds},{"fold_turns",room.samples()[i]->turns.size()}});
     result["min_thickness_mm"]=1000*minimum;
     result["max_thickness_mm"]=1000*maximum;
+    if (has_footwear(room.pattern)) {
+        result["footwear"]=footwear_json(room.pattern.footwear);
+    }
+    if (has_details(room.pattern)) result["detail_triangles"]=room.detail_mesh().faces.size();
     result["shell_vertices"]=fit.shell().positions.size();
     result["shell_triangles"]=fit.shell().faces.size();
     if (!sheet.gauge.empty()) {

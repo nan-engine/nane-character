@@ -47,7 +47,8 @@ The base finish is part of the surface material.
   and any baked appearance, so the original image is no longer required.
 * Release a slider or finish entering a number to rebuild the preview. **Ctrl+S**
   publishes the current shape to the same model path. **Undo saved shape** reopens
-  the previous revision. Keep the model, adjacent `.studio.json` and
+  the previous revision. Keep the [Dev source archive](#dev-v2-character-sources)
+  or, for loose projects, the model, adjacent `.studio.json` and
   `_studio_versions` together. The recipe is stored in the model's `gnm_body` field.
 * For walking and talking, generate a take in **Animations**, import a video in
   **Face**, then reselect the body take and choose **Layer face video…**. The takes
@@ -108,7 +109,7 @@ An imported animated FBX produces a new take immediately.
 
 On a SOMA-30 or GNM Body rig, **Unbake & edit** opens the [SOMA animation editor](docs/SOMA_ANIMATION.md).
 For agent-driven editing, start with the [MCP workflow and command reference](docs/SOMA_ANIMATION.md#mcp-workflow).
-Start from Kimodo, a SOMA-30/77 NPZ, or **New SOMA animation**. Edit body and finger layers,
+Start from GEM-X video capture, Kimodo, a SOMA-30/77 NPZ, or **New SOMA animation**. Edit body and finger layers,
 extract IK paths, match takes, warp root motion and check foot contacts before saving a
 new playable clip. Choose **Open layers** on the saved take to continue editing.
 **Export SOMA NPZ** writes the selected motion with its rate, root travel, contacts and any
@@ -117,8 +118,40 @@ SOMA-77 detail. **FBX / Cascadeur** contains the optional external exchange tool
 To remove a clip from the current character's list, select it and click **Remove**
 below the list, or right-click its row and choose **Remove from list**. Click
 **Removed** beside the search box and select a clip to restore it. Studio saves
-the list in `removed_clips.json` in that character's motion folder. The animation
-files, prompts, shared game clips and Cascadeur exchanges stay on disk.
+the list in `removed_clips.json` in that character's motion folder or in
+`removed_clips.studio.json` in the Dev V2 store for imported models. Removing a
+listing preserves the animation, prompt, shared clips and Cascadeur exchanges.
+
+### Local video motion capture
+
+Open a GNM Body or SOMA-30 character. In **Animations → Motion Capture / GEM-X**
+choose a video with one full-body performer. Set a start and length in seconds.
+Length zero uses the remainder up to 60 seconds. Use **Estimate camera rotation**
+for pans with visible background detail. Click **Capture & edit**. Studio saves
+the original take, then opens 30 fps SOMA-77 layers. Save edits under a new name.
+For a preview first, clear **Open in SOMA editor** and use **Unbake & edit** later.
+
+**Auto** prefers a compatible NVIDIA CUDA device, then a hardware DXGI adapter
+for DirectML, then CPU. A failed accelerator can trigger a CPU retry in Auto.
+Explicit choices return errors if the selected accelerator cannot run.
+DirectML accelerates the person detector and both DINOv3 encoders. The pose
+heads and temporal model run on CPU in this mode. CUDA uses PyTorch for the
+pose and temporal models with CPU person detection. All modes run the SOMA
+contact solver on CPU. This workflow processes recorded video locally.
+
+First capture installs missing dependencies. **Install / verify GEM-X** prepares
+the selected device ahead of time. Allow roughly 16 GiB for the models, shared
+CPU/DirectML environment and DirectML cache, plus download and temporary space.
+CUDA uses a separate environment and shares the model files. The default root
+is `%USERPROFILE%\.nane\CharacterStudio\gem-x\v1`. To change it, set
+`NANE_GEMX_HOME` to an absolute directory before launching Studio. The installer
+adds `v1`. **Cancel** stops the background job and keeps completed downloads.
+The models stay outside the project and Studio distribution. See the
+[GEM-X code and notices](https://github.com/NVlabs/GEM-X/tree/4aef1452e5df171deff4f293c08e643eb450981e),
+[GEM-X weights](https://huggingface.co/nvidia/GEM-X),
+[SOMA-X assets](https://huggingface.co/nvidia/SOMA-X) and
+[detector setup](https://github.com/NVlabs/GEM-X/blob/main/docs/PRETRAINED_MODELS.md)
+for upstream terms and credits.
 
 ### Local motion generation
 
@@ -156,7 +189,7 @@ Credentials and model weights stay outside the project.
   colors, base textures and visible particle strands. Custom node graphs,
   simulation and facial controls remain in Blender.
 * **Blender** opens the original scene. After saving in Blender, press **Update**
-  in Studio. The `.studio.json` sidecar points to a new model under
+  in Studio. The `.studio.json` profile (inside the source archive in Dev V2) points to a new model under
   `_studio_versions`. **Undo update** restores the previous model. Both operations
   keep the take library and compatible preview edits. **Relink...** changes the source.
 * **Cascadeur** exports the selected pose or clip and skin, then opens a separate
@@ -172,6 +205,8 @@ Credentials and model weights stay outside the project.
   (default port 8765, configurable with `CASCADEUR_MCP_PORT`).
 
 The project owns takes and exchanges in `characters/motion/{models,packages}`.
+For imported models in binary Dev V2, [saved takes and their editable layers](docs/SOMA_ANIMATION.md#storage-and-interchange)
+use virtual paths under `characters/motion/models` in `assets/store.nane`.
 The optional `art/characters/studio.json` manifest supplies an asset-relative
 `preferred` model and `sources` map from asset paths to Blender paths and rig names.
 Project-relative `takes` and `libraries` folders contain `takes.json` and SOMA
@@ -256,8 +291,8 @@ Use `edit_gnm_identity` with `seed`, `blend`, a single `index` and `offset`, or
 
 **Ctrl+S**, **Save & update game** and MCP `save_character` update the character in the project. Scenes keep their model path. An already loaded scene may need a reload.
 
-* For a project `.nanechar.json`, Studio saves the editable document and verifies the generated model, materials and clips under `assets/characters/<slug>` in one transaction. **Cook & Verify** also publishes dialogue, voice files, localization and prefabs. Ordinary saves leave those files in place.
-* For a GNM replacement on an imported body, Studio updates the existing game `.naneasset.json` and records the editable revision beside it. Keep the adjacent `.studio.json` and `_studio_versions` folder with the asset. Either the original model path or the active revision's game path opens the editable character.
+* For a project `.nanechar.json`, Studio saves the editable document and verifies the generated model, materials and clips. **Cook & Verify** also publishes dialogue, voice files, localization and prefabs. Dev V2 replaces the owned package as a whole. Subsequent saves rebuild the optional outputs enabled by the last cook.
+* For a GNM replacement on an imported body, Studio updates the existing game model and records an editable revision. Loose projects keep the profile beside the model. Dev V2 keeps the profile and all versions inside the archive.
 * An ordinary headless CLI save updates the model too. `--dry-run` still writes nothing.
 
 ## Link a fitted GNM head to an editable character
@@ -338,9 +373,60 @@ With `3D brush on skin` enabled, `Skin Radius (m)` sets the dab size on the refe
 
 Clothing, hair, existing UV strokes and the explicit UV skin mode use `UV Radius` and `Mirror U`. These brushes paint the material texture, including repeated or neighboring UV islands within the dab.
 
+### Dev V2 character sources
+
+In a project with `assets/store.nane`, scenes use the logical path
+`characters/<slug>/<slug>.naneasset.json`. Studio opens that path through
+`--project <root> --character <slug>`, an explicit logical model path or MCP
+`load_character`. The model path need not exist on disk. Never unpack the
+character into the project or copy worker output to `assets`. The raw
+`scripts/motion/studio.py` worker refuses working directories anywhere inside
+a Dev V2 project. Use a private temporary directory for standalone worker tests.
+
+* Use MCP `new_character`, wait for `animation_state.busy` to clear and check
+  `error`. Creation publishes the body. After Tailor **Bake & return**, use
+  **Save & update game** or `save_character`. A pose-only save changes the archive.
+* Keep `art/studio/characters/<slug>.nanestudio` in source control with the Dev
+  store. This single ZIP archive holds the original, profile, portrait, pins,
+  licenses, materials, Tailor recipes and revision history. Studio opens it in
+  a private temporary workspace. The game reads the typed package through VFS.
+  Without the archive Studio can preview the game model and animate it. To edit
+  the body again, restore the matching archive.
+* Template recipes remain in `characters/*.nanechar.json`. Studio-generated
+  template portraits use `.naneportrait` archives. Keep any linked original
+  photos, Blender scenes and Cascadeur projects with their source files.
+* For publication, `StudioAssetPublication::begin` reserves the private import
+  directory. `publish_binary_package` verifies ownership and replaces the
+  runtime dependencies in one catalog update. The prior implementation used
+  `begin_editable` with loose local entries under the project asset root. That
+  also committed the unpacked source tree. The new writer only promotes the
+  source archive after the catalog switches. Reopening recovers a pending
+  archive when its revision matches the store.
+
+#### Bring an existing Studio folder into Dev V2
+
+Close Studio. From the Character Studio checkout run the first command for a
+dry run and the second to migrate a dedicated character folder.
+
+```powershell
+python -B scripts\migrate_character_sources.py C:\Game hero
+python -B scripts\migrate_character_sources.py C:\Game hero --apply
+```
+
+The tool verifies every archived file against the original, then moves the
+whole original folder outside the project to `C:\Game-studio-backups\hero`.
+Use `--backup <unused-folder>` on the same volume to change the destination.
+For a folder already rescued outside the project, run
+`python -B scripts\migrate_character_sources.py C:\Game hero --source C:\Rescued\hero --apply`.
+That folder stays in place.
+Existing archives, conflicting folders, linked paths and missing revisions
+stop the operation. The tool leaves the store untouched. Reopen the model
+and save in Studio to publish an unpublished worker result. Keep the backup
+until the model, earlier versions and Tailor patterns have been verified.
+
 ### Tailor
 
-Open **Wardrobe → New garment** or **Tailor** on a character template or GNM Body. The `--tailor` flag opens the fitting room directly. The **Upper**, **Lower** and **Outer** slots each store one editable garment. Draft **Jeans** first, choose **Bake & return**, then draft **Hooded jacket**. The lower layer participates in the jacket fitting. **Ball gown** has separate bodice, sash and skirt pieces. **Blank** starts a custom cut.
+Open **Wardrobe → New garment** or **Tailor** on a character template or GNM Body. The `--tailor` flag opens the fitting room directly. Each of **Upper**, **Lower**, **Outer**, **Footwear**, **Headwear**, **Gloves** and **Neckwear** stores one editable garment or pair. Draft **Jeans** first, choose **Bake & return**, then draft **Hooded jacket**. The lower layer participates in the jacket fitting. **Ball gown** has separate bodice, sash and skirt pieces. **Blank** starts a custom cut.
 
 1. In **Split** or **Pattern**, drag corners and add points. Open or save a portable `.pattern.json` file. Measurements use metres internally. **Open** adjusts a measured pattern to the current body. Hold Shift while clicking **Open** to keep the original proportions and scale by height alone. **3D fit** shows the same panels on the mannequin. Use the wheel to zoom, right drag to orbit and middle drag to pan.
 2. Draw a **Hole** inside a panel or drag a **Slit** from an edge. Both tools also work on the 3D surface. Refine the opening in the pattern. Select **Sew**, click two edges and use **Reverse** to change which endpoints meet. The arrows show stitch direction. **Unpick** releases a pair. Splitting a stitched edge opens that seam.
@@ -352,6 +438,34 @@ Open **Wardrobe → New garment** or **Tailor** on a character template or GNM B
 8. **Bake & return** builds a skinned mesh with UVs, hem thickness, material maps and the edited weights. On GNM Body, **Keep full body** preserves all skin triangles for inspection. **Include selected animation** adds the current take and **Include pose test clips** generates a round trip for each capture. Ctrl+S in the main Studio saves the character and updates its game model. Ctrl+S inside Tailor saves the pattern alone. Reopen the garment's slot to edit the fitting. [Clothing in motion](docs/TAILORING_RUNTIME.md) covers export limits, playback checks and possible future support for runtime pose driving and local physics.
 
 **Check clipping** pauses the simulation. Red points mark vertices or triangle centres more than 1 mm inside the body. Pink rings mark triangles that cross the body, another garment underneath or the seat. Amber points mark triangles that cross another triangle in the active garment. **Body overlap** counts arm and hand faces crossing the rest of the body before dressing. Expand **Most stretched edge** for the panel, seam, rest length and current length. The crossing report separates exterior, lining and rim pairs. When the source animation leaves no gap, test **Arm spread** and check the original pose separately. Both tests include the full exterior, lining and exposed edges. Use **Focus deepest**, **Focus contact** and **Focus crossing** to inspect them. The underlayer counts refer to the body. The samples can miss a thin intersection, and the crossing test excludes touching and coplanar faces. **Strain** shows stretched edges. Review both sides and the side view, particularly where a sleeve meets the torso or a thigh meets the waistband.
+
+#### Shoes and winter accessories
+
+Start in **Wardrobe → New garment**. Use **Custom fit** before sculpting. Measurements are millimetres on a 178 cm reference body and scale with stature. The contours also use local measurements from the actual character. Changing measurements recuts the pattern, keeping edits to the outlines, sections and materials. A recut from the guides replaces freehand 3D pulls. Save the fitted garment with **Bake & return** and Ctrl+S in Studio.
+
+| Pattern | Fitting and construction |
+| --- | --- |
+| Shoes / Winter boots | Each foot has a measured last, an upper with nine cross sections, and a closed outsole. The heel counter and toe box widen independently. Adjust sole height, collar height above the ankle, side and instep ease, toe room and extra heel thickness. Heel thickness raises the back of the sole wall. The sole curves up at the toe and the chevron layout leaves room under the arch. Select a panel and use **Both soles** or **Both uppers** to edit the pair. Uncheck to change one piece. The sole follows the foot bone and the shaft blends into the shin. Open **Lacing** and **Outsole tread** to model the hardware and contact surface. **View upper** and **View sole** frame the selected design. |
+| Knit beanie / Trapper hat | Adjust the forehead drop, hair allowance, crown rise, turn-up and optional ear flaps. Four gores shape the crown and the turned band. Use **Binding & stitches → Details** to choose rib knit, shearling or waxed hide. The trapper has separate chin tabs. Check the result with the intended hairstyle in Studio. The allowance does not simulate hair compression. |
+| Gloves | The hand panel traces the character's fingers on both sides of the hand. Its contour trims both faces together at mesh resolution. Use finger ease, cuff length, wrist ease and the open fingertip cut. Each ribbed cuff has two sewn panels. |
+| Scarf | Two folded panels wrap around the neck. The two ends are sewn to the front edge. Use **Wool tartan** under **Weave** and adjust the pattern repeat. Select an end and set **Binding & stitches → Fringe mm** to change the yarn length or set it to zero. Set wrap height, neck ease, width and lengths. Bake the jacket first, settle the scarf with **Simulate**, then check contact. |
+
+### Shoe construction
+
+- **Lacing** follows the fitted vamp. Choose criss-cross or straight bars. Set the number, diameter and spacing of the eyelets, length of the laced area, cord diameter, tied bow and cord and hardware colours. **None** removes the facing, tongue and hardware.
+- **Outsole tread** fits the front and heel of each foot independently. Choose chevrons, staggered blocks or a smooth sole. Set the row count, depth below the outsole, channel gap, bevel and rubber colour. Check ground clearance with the intended foot placement in the game. Increasing depth adds material below the sole and leaves the skeleton unchanged.
+- **Cuff** and **Welt** control the rolled collar and stitched rim. Set either to zero to omit it. Lengths use reference millimetres at 178 cm. **Fewer segments** reduces subdivisions on the laces, eyelets and leather strips. **Spacing** changes the density of the underlying physical shell. The inspector gives the triangle count for the whole pair.
+- The attachments use the fitted surface and its skin weights, including painted weights. They share the garment's material atlas and mesh section. Inspect the silhouette in **Pose & weights**. They follow the rig without a separate cord simulation. Outer layers reserve space for the trim using its projection above the fitted surface. The fitting report counts shell intersections. Check loose ends in the exported mesh too.
+
+For a freehand shoe start with **Blank**, select **Footwear** under **Bake into**, enable **Hold shape**, remove the original pins and choose the panel's **Attachment**. Use **Placement** and **Add shape sections** to bend a flat panel into a last. Under **Shape sections**, move the five XYZ control points in each row. Add or duplicate panels, join the edges and assign each sole to the corresponding foot. **Frame selected piece** zooms to the work area. The measured patterns expose the same section editor. Use **Toe quarter** to assign the two front halves of each upper and outsole to the negative and positive transverse sides of the last. Front sections run from the side to the centre toe seam. Use at least five rows from collar to base. Lacing reach is measured along the centre seam down to the penultimate row. For a sole the third row marks the perimeter where the sidewall turns under the foot. Rear halves run from the centre heel seam to the side.
+
+For a panel with sections, **Volume & cut → Smooth guides** rounds the transition between measured contours. On flexible cloth, **Set folds from guides** uses the initial drape for rest lengths and bend angles. Set the material crease retention to zero to keep the initial folds through simulation. The scarf uses this option. Fringe attaches to free edges along the last section. Its yarn follows the hem through rig motion and captured drapes. The collision report covers the cloth shell and excludes attached yarn.
+
+Formed pieces keep their shape while fitting. Use **Pull** to sculpt, **Pose & weights → Skin only** to check motion and **Weights** to edit individual influences. The scarf uses the cloth solver and supports captured drapes. Check clipping after changing dimensions and for the specific motions to ship.
+
+The MCP action `footwear` updates a subset of the current shoe settings. For example, send `{"action":"footwear","footwear":{"lacing":1,"pairs":8,"cord":4.5,"tie":true,"tread":2,"rows":9,"depth":7,"compact":true}}`. Use `lacing` values 0, 1 and 2 for none, criss-cross and straight bars, and `tread` values 0, 1 and 2 for smooth, chevron and staggered blocks. State includes `footwear`, `shell_triangles` and `detail_triangles`.
+
+The MCP action `measure` accepts a `dimensions` object with any subset of keys returned in `pattern.dimensions`. For example, after opening `Winter boots`, send `{"action":"measure","dimensions":{"sole":24,"shaft":110}}`. The Windows test `python tests/tailoring_workflow.py build/windows-release/bin/nane_character_studio.exe --accessories` checks the assembled outfit, saved sections and reopen, including a subsequent GNM face edit when the local models are installed.
 
 #### Thickness and folds
 
@@ -523,11 +637,11 @@ Pass `--mcp-stdio` to expose JSON-RPC 2.0 MCP tools on stdin/stdout (`serverInfo
 
 The Windows x64 ZIP includes the runtime. Extract the entire archive and start `nane_character_studio.exe` or install it from Nain Launcher.
 
-Source builds require Visual Studio 2022 Desktop development with C++, CMake and the Release NaneTools SDK with [NMR1 morph support](https://github.com/nan-engine/nane/blob/ba7576242b5d8589c47b0519c61115bb8e03a407/docs/CHARACTER_MORPHS.md). Character Studio 0.1.4 uses [NaneTools 0.1.18](https://github.com/nan-engine/nane/releases/tag/0.1.18). With the matching engine checkout built in a sibling `nane` directory, run these commands from the Character Studio repository in a Windows command prompt.
+Source builds require Visual Studio 2022 Desktop development with C++, CMake and a Release NaneTools SDK with [NMR1 morph support](https://github.com/nan-engine/nane/blob/ba7576242b5d8589c47b0519c61115bb8e03a407/docs/CHARACTER_MORPHS.md), TressFX and `publish_binary_package`. With the matching engine checkout built in a sibling `nane` directory, run these commands from the Character Studio repository in a Windows command prompt.
 
 ```cmd
-cmake --install ..\nane\build\windows-release --component NaneTools --prefix "%LOCALAPPDATA%\nane\SDK\0.1.18\windows-release"
-set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\0.1.18\windows-release\cmake"
+cmake --install ..\nane\build\windows-release --component NaneTools --prefix "%LOCALAPPDATA%\nane\SDK\studio-dev\windows-release"
+set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\studio-dev\windows-release\cmake"
 scripts\build_windows.cmd
 ```
 
@@ -535,6 +649,16 @@ The application and its private runtime are in `build\windows-release\bin`.
 
 On a Windows machine with Vulkan, run `python -B tests\animation_library.py build\windows-release\bin\nane_character_studio.exe`
 to check removal, reopening and restoration on a temporary copy of a bundled character.
+
+To check layered SOMA editing on a synthetic Dev V2 project, run
+`python -B -X utf8 tests\soma_dev_store.py build\windows-release\bin\nane_character_studio.exe ..\nane\build\windows-release\bin\nane_content_cooker.exe`.
+The test creates its own rig and removes the project on exit.
+
+To check GNM creation, outfit replacement, portrait editing and store-only reopening through offscreen MCP, install the GNM models and run
+`python -B tests\gnm_dev_store.py build\windows-release\bin\nane_character_studio.exe ..\nane\build\windows-release\bin\nane_content_cooker.exe`.
+The test creates and removes a temporary Dev V2 project.
+Run `tests\character_package_dev_store.py` with the same arguments for template
+Save, Cook & Verify, repeat publication, blocked output paths and portrait edits.
 
 With the GNM Body models installed, run
 `build\windows-release\bin\character_studio\motion\python\python.exe -I -B tests\gnm_wardrobe.py build\windows-release\bin\nane_character_studio.exe`

@@ -1,4 +1,5 @@
 #include "character_studio_application.hpp"
+#include "binary_store.hpp"
 #include "character_hair_motion.hpp"
 
 #include "character_ai_bridge.hpp"
@@ -926,10 +927,12 @@ void CharacterStudioApplication::draw_wardrobe_right(
     }
     ImGui::Checkbox("Auto-Pick Hit Surface", &paint_auto_target_);
     if (!paint_auto_target_) {
-        static constexpr std::array<CharacterPaintTarget, 7U> targets{
+        static constexpr std::array<CharacterPaintTarget, 4U+tailoring::slots.size()> targets{
             CharacterPaintTarget::skin, CharacterPaintTarget::outfit_primary,
             CharacterPaintTarget::outfit_secondary, CharacterPaintTarget::hair, CharacterPaintTarget::cloth_upper,
-            CharacterPaintTarget::cloth_lower, CharacterPaintTarget::cloth_outer};
+            CharacterPaintTarget::cloth_lower, CharacterPaintTarget::cloth_outer,
+            CharacterPaintTarget::cloth_footwear, CharacterPaintTarget::cloth_headwear,
+            CharacterPaintTarget::cloth_gloves, CharacterPaintTarget::cloth_neckwear};
         if (ImGui::BeginCombo("Target Slot", to_token(paint_pinned_target_).data())) {
             for (const auto t : targets) {
                 if (ImGui::Selectable(to_token(t).data(), t == paint_pinned_target_)) {
@@ -1378,7 +1381,8 @@ void CharacterStudioApplication::draw_acting_bottom(
             : node.text;
         const SynthesizedSpeechClip speech = synthesize_dialogue_speech(
             node.id, line, pkg.voice, shell.preview_mesh().skeleton, pkg.identity.seed);
-        const std::filesystem::path out_wav = shell.project_directory() / "assets" / "audio" /
+        const std::filesystem::path out_wav = shell.project_directory() /
+            (binary_store(shell.project_directory()) ? "characters/exports" : "assets/audio") /
             (pkg.identity.slug + "_" + node.id + ".wav");
         std::string err;
         if (write_pcm_wav_file(out_wav, speech.mono_pcm, speech.sample_rate, err)) {

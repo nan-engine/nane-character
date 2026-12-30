@@ -23,6 +23,13 @@ be installed when using `--offline`.
 & "C:/GDF/nane-character/build/windows-release/bin/nane_character_studio.exe" --project "C:/path/to/project" --character "C:/path/to/body.naneasset.json" --offline --animations --mcp-stdio
 ```
 
+For a Dev binary store, pass the absolute virtual path under the project's
+`assets` directory, for example `C:/Game/assets/actors/hero.naneasset.json`.
+Studio reads the rig and preview dependencies directly from the store.
+For this example, the virtual folder for a saved take is
+`characters/motion/models/actors/hero/<take>/` inside `assets/store.nane`.
+Use the library label from `animation_state.clips` to select it.
+
 Connect an MCP client over stdio. Let it initialize the session and list tools.
 For a raw transport, use [MCP initialization](https://modelcontextprotocol.io/specification/2024-11-05/basic/lifecycle)
 and one JSON-RPC message per line. A [tool call](https://modelcontextprotocol.io/specification/2024-11-05/server/tools)
@@ -47,6 +54,7 @@ a time and read its response before choosing the next command.
 | Starting point | Tool | Arguments |
 |---|---|---|
 | Library | `preview_animation` | `{"name":"<exact label from clips>"}` |
+| Local body video | `capture_gemx` | `{"source":"C:/footage/walk.mp4","name":"walk","start":0,"duration":0,"backend":"auto","camera":"static","edit":true}` |
 | Local Kimodo | `generate_take` | `{"name":"walk","prompt":"A person walks forward naturally, then comes to a stop.","model":"rp","frames":90,"steps":32,"seed":42}` |
 | SOMA-30 or SOMA-77 | `import_soma` | `{"name":"capture","source":"C:/path/to/motion.npz"}` |
 | Empty timeline | `soma_animation` | `{"action":"new","frames":61,"fps":30,"name":"reach"}` |
@@ -55,7 +63,17 @@ Kimodo accepts `rp` or `seed`, 30–300 frames and 1–200 steps. For generation
 import and export, poll `animation_state` until `busy=false`. Stop on a nonempty
 `error` or a timeout. Check `selected` before editing. Do not resubmit a pending job.
 
-For a selected clip, call `soma_animation` with `{"action":"unbake"}`. This
+For GEM-X, `animation_state.gemx` reports the automatic choice, adapter names,
+installation markers and the most recent result. To preinstall, call
+`setup_gemx` with `{"backend":"auto"}`. Both tools accept `auto`, `cpu`,
+`directml` or `cuda`. Capture installs missing files. Use `cancel_gemx` to stop
+a pending capture or setup. Poll `animation_state` until idle and check `error`.
+Inspect `gemx.selected` for the saved device, frame count and tracked count.
+`gemx.last.fallback` explains an automatic retry. By default the captured
+document is already open. Call `soma_animation` with `{"action":"state"}`.
+To preview the take without opening the editor, pass `edit=false`.
+
+For a selected clip outside the editor, call `soma_animation` with `{"action":"unbake"}`. This
 keeps root travel unless you pass `in_place=true`. For an existing layered take,
 use `{"action":"open"}` to resume it. A `new` document is already open.
 
@@ -97,7 +115,7 @@ to revert a bad edit. See [what the checks measure](#what-the-checks-measure).
 3. After closing, check `animation_state.selected` again. To write a portable
    clip, call `export_soma` with `{}`, poll to completion and record `soma_output`.
    Confirm that the rotation matrix shape, frame rate and foot contacts match the
-   intended take. Keep the native folder for future edits.
+   intended take. Keep the native take and its layers for future edits.
 4. Call `request_quit` with `{}` when finished with a private process. A dirty
    document blocks closing. Only use `discard_changes=true` for deliberate disposal.
 
@@ -162,6 +180,29 @@ samples. Keep indices from the same revision.
 For automated scenarios see the [offscreen workflow test](../tests/soma_workflow.py).
 
 ## Interactive editing
+
+### Capture a video
+
+On a GNM Body or SOMA rig, open **Animations → Motion Capture / GEM-X**.
+Use one visible performer with both feet in frame. Choose the local video,
+adjust **Start** and **Length** in seconds and click **Capture & edit**.
+Length zero takes up to the next 60 seconds. The default camera is static.
+For rotation estimated from the background, enable **Estimate camera rotation**
+or set `camera` to `background`. Translation of the camera can still affect root travel.
+The body tracker estimates hidden joints. Check fingers, foot plants and
+occluded poses on the timeline. Use the separate face workflow for expressions.
+
+Studio normalizes the selected interval to 30 fps and saves a non-looping
+SOMA-77 source take. It centers horizontal hip travel at the first frame
+and scales travel from leg length before binding to the target. GEM-X contact
+IK runs before retargeting. The editor then uses the four recorded foot
+channels for adjustable placement and locking on the character's own rig.
+Inspect **Before** and **After** and save a separate layered take.
+The source NPZ includes the original global prediction parameters, tracking
+mask and six contact logits. Dev V2 archives it in `source.npz.studio.json`
+inside the take. The input video stays at its original location.
+
+### Work with layers
 
 1. Open a **GNM Body** or a character with the 30 joint names and parent indices in
    [soma30.json](../scripts/motion/soma30.json). The body must be the first 30 joints.
@@ -312,11 +353,38 @@ correction. These values account for a change in root heading. Use
 
 ### Storage and interchange
 
-The character motion directory receives a fresh folder on every save. It contains
-`layers.soma.json` for editing, `settings.json` for the library and a baked
-`take.naneanim` for runtime use. A SOMA-77 take also stores `soma77.f32` with
-47 local XYZW rotations per sample in the remaining SOMA joint order. Keep the
-folder together. A standalone native clip only carries the joints mapped to the
+Each save creates a new take. For a model at `assets/<path>/<model>.naneasset.json`,
+the library uses `characters/motion/models/<path>/<model>/<take>/`. In binary Dev V2
+the path is a key relative to the asset root. The library reads the store first
+and also lists older on-disk takes. A duplicate label selects the stored take.
+Studio leaves existing folders intact and adds a suffix when a title is reused.
+
+| Loose input | Dev V2 package member | Contents |
+|---|---|---|
+| `take.naneanim` | `take.naneanim` | Original baked clip, including events |
+| `settings.json` | `settings.studio.json` | Original settings, including `action` and contact labels |
+| `layers.soma.json` | `layers.soma.studio.json` | Editable document with bind, layers, events, warp and cleanup |
+| `soma77.f32` | `soma77.studio.json` | `xyzw_f32le_hex` holds the lowercase hex of all original bytes, 47 local XYZW rotations per sample |
+| `source.npz` | `source.npz.studio.json` | Generated recording, with original bytes as lowercase hex in `bytes_hex` |
+| `edited.fbx` | `edited.fbx.studio.json` | FBX returned to the library, using the same `bytes_hex` field |
+
+To import existing takes, stage one folder per publication in a fresh
+`.nane/work/import-<uuid>/assets/` tree. Keep the relative path and JSON values
+unchanged. Ordinary clips and facial recordings have no layer document.
+Preserve the available source files in the same package. To recover an
+archived recording from its decoded document use `bytes.fromhex(doc["bytes_hex"])`
+in Python. Preview reads the baked clip and settings. Explicit NPZ and
+Cascadeur exports still create files for other applications.
+
+Use `publish_binary_package` with the exact relative clip key as `entry`, an
+empty `previous` and a fresh UUID as `revision`. This prevents overwrites.
+The importer records `*.studio.json` as author-only MessagePack metadata.
+Verify the VFS clip bytes and decoded documents against the originals, then
+restart Studio and check the label, preview and **Open layers** before retiring
+any loose copy. The per-character list of hidden clips is a separate
+`removed_clips.studio.json` document at the library root.
+
+A standalone native clip only carries the joints mapped to the
 character, with combined knuckle rotations on shorter chains.
 Changes to proportions require a fresh unbake
 when the stored bind check fails. Editing a take never replaces the game's
@@ -341,6 +409,26 @@ heel and right toe. Values above 0.5 count as contact. Studio also reads
 and combines toe-base and toe-end contacts on each foot. Export uses four columns.
 
 ## Verification
+
+The offline GEM-X CTest checks joint order, root scale, contact channels,
+detail rotation storage and backend selection on simulated device errors.
+The optional test below runs the actual capture worker, edits a finger key,
+restarts Studio and checks the original and saved curves. Supply a short local
+video. It may download the models. Use `--cooker` with the Windows cooker
+path for a temporary binary Dev V2 project or omit it to test an installed GNM Body.
+
+```powershell
+$bin = "build/windows-release/bin"
+& "$bin/character_studio/motion/python/python.exe" -I -B -X utf8 tests/gemx_workflow.py "$bin/nane_character_studio.exe" "C:/footage/walk.mp4" --backend auto --cancel --setup
+```
+
+The Dev V2 test creates a temporary rig and project, saves and reopens clips
+through offscreen Studio and verifies the catalog with the Windows content
+cooker. It needs no user project or downloaded models.
+
+```powershell
+python -B -X utf8 tests/soma_dev_store.py build/windows-release/bin/nane_character_studio.exe ../nane/build/windows-release/bin/nane_content_cooker.exe
+```
 
 From a Windows source checkout, run CTest and, with the GNM Body models
 installed, the separate offscreen test. The latter creates a disposable actor,

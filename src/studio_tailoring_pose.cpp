@@ -76,13 +76,19 @@ void StudioTailoring::retest(bool focus) {
         // outfit was authored in a different order. Jeans settle first.
         Id first=0;
         for (const auto& inner:outfit) if (below(inner.pattern.slot,pattern.slot)) {
+            if (inner.pattern.formed) {
+                first+=Id(inner.sheet.points.size());
+                continue; // Already skinned into the support by pose().
+            }
             auto& layer=layers_.emplace_back();
             layer.first=first;
             first+=Id(inner.sheet.points.size());
             layer.fit.pose(body,inner,outfit,pose_,blend_,true,layer.cut,motion,spread_);
             preview_.update_layer(layer.fit,layer.first);
         }
-        if (layers_.size()==2 && layers_.front().cut.slot==0) std::swap(layers_[0],layers_[1]);
+        // Resolve the layer stack from the body outwards, without changing
+        // the original vertex offsets in each support mesh.
+        std::ranges::sort(layers_,{},[](const auto& l){return std::ranges::find(fitting_order,l.cut.slot);});
     };
     if (pose_==clip_pose) {
         SkeletonPose sample;
@@ -111,6 +117,7 @@ void StudioTailoring::retest(bool focus) {
     play=physical_;
 }
 void StudioTailoring::test_pose(Id pose,float blend,bool physical,bool heat,Id bone,std::optional<float> spread) {
+    if (physical && pattern.formed) throw std::runtime_error("Use Skin only to test a formed piece.");
     if (spread && !(*spread>=0 && *spread<=30)) throw std::runtime_error("Use 0 to 30 degrees of arm spread.");
     if (change_ || held_) throw std::runtime_error("Release the current tool first.");
     if (pose==clip_pose && clip_.name.empty()) throw std::runtime_error("Select an animation in Studio first.");
@@ -139,8 +146,12 @@ void StudioTailoring::advance() {
     if (testing_) {
         if (!physical_) throw std::runtime_error("Switch to Cloth to simulate this pose.");
         for (auto& layer:layers_) {
-            if (layer.cut.slot==0 && layers_.front().cut.slot==1)
-                layer.fit.update_layer(layers_.front().fit,0);
+            Id offset=0;
+            for (const auto& item:outfit) if (below(item.pattern.slot,layer.cut.slot)) {
+                for (const auto& inner:layers_) if (inner.cut.slot==item.pattern.slot)
+                    layer.fit.update_layer(inner.fit,offset);
+                offset+=Id(item.sheet.points.size());
+            }
             layer.fit.gravity=preview_.gravity;
             layer.fit.self_contact=preview_.self_contact;
             layer.fit.step(layer.cut);
@@ -148,7 +159,7 @@ void StudioTailoring::advance() {
         }
         preview_.step(active_pattern_);
     } else {
-        auto_.clear();
+        auto_.clear();refresh_details_=true;
         sim.step(pattern);
         samples_.at(pattern.slot).clear();
         dirty=true;
@@ -179,7 +190,7 @@ void StudioTailoring::save_stroke() {
 void StudioTailoring::reset_weights() {
     if (!manual()) return;
     remember();
-    manual_.clear();
+    manual_.clear();refresh_details_=true;
     save_stroke();
 }
 void StudioTailoring::learn_weights(float factor) {
@@ -210,7 +221,7 @@ void StudioTailoring::learn_weights(float factor) {
     physical_=corrected_=false;
     if (result.weights.changed) {
         remember();
-        manual_=std::move(skin);
+        manual_=std::move(skin);refresh_details_=true;
         save_stroke();
     } else retest(false);
     result.after=check();
@@ -245,8 +256,8 @@ void StudioTailoring::capture_drape(bool refine) {
         auto composed=outfit;
         replace(composed,{pattern,sim.sheet(),weights(),manual(),samples()});
         for (auto& item:composed) item.drapes=updated.at(item.pattern.slot);
-        for (Id slot:{1u,0u,2u}) for (auto& item:composed) {
-            if (item.pattern.slot!=slot || (slot!=pattern.slot && !below(slot,pattern.slot))) continue;
+        for (Id slot:fitting_order) for (auto& item:composed) {
+            if (item.pattern.formed || item.pattern.slot!=slot || (slot!=pattern.slot && !below(slot,pattern.slot))) continue;
             // Open sharp bends enough to rotate the thickness vector on
             // either side of this key. A tight seam may have no extra room.
             bool fitted=false;
@@ -419,6 +430,7 @@ void StudioTailoring::paint(Id point,Id joint,Id mode,float radius,float strengt
     remember();
     try {
         if (!manual()) manual_=weights();
+        refresh_details_=true;
         painter_.apply(sim.sheet(),manual_,sim.body().rig,point,joint,mode,radius,strength,weight);
         joint_=joint;
         if (radius>0) {brush_mode_=mode;radius_=radius;strength_=strength;weight_=weight;}
@@ -489,7 +501,8 @@ void StudioTailoring::pose_controls() {
             try {capture_drape(true);error.clear();} catch (const std::exception& e) {error=e.what();}
         }
         ImGui::SetItemTooltip("Add an intermediate sample by reprojecting the lining and fill at the current angle.");
-    } else ImGui::TextWrapped("Skin only shows the four bone influences used by the baked mesh. Switch to Cloth to settle folds.");
+    } else if (pattern.formed) ImGui::TextWrapped("This formed pattern follows the rig. Use Weights to adjust the attachment.");
+    else ImGui::TextWrapped("Skin only shows the four bone influences used by the baked mesh. Switch to Cloth to settle folds.");
     if (!samples().empty() && ImGui::TreeNode("Captured poses","Captured poses   %zu / %u",samples().size(),max_drapes)) {
         const auto mix=corrected()?drape_mix(samples(),sim.body().rig,preview_.motion()):PoseMix{};
         for (Id i=0;i<samples().size();++i) {

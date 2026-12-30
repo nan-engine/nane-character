@@ -1,6 +1,7 @@
 #pragma once
 
 #include "skeletal_animation.hpp"
+#include <nlohmann/json_fwd.hpp>
 #include <span>
 
 namespace nane::soma {
@@ -23,6 +24,8 @@ void apply_detail(AnimationClip&, const CookedSkeletonAsset&, std::span<const De
 std::vector<DetailFrame> recover_detail(const AnimationClip&, const CookedSkeletonAsset&);
 std::vector<DetailFrame> read_detail(const std::filesystem::path&);
 void write_detail(const std::filesystem::path&, std::span<const DetailFrame>);
+std::string encode_detail_hex(std::span<const DetailFrame>);
+std::vector<DetailFrame> decode_detail_hex(std::string_view);
 int contact_bits(char label) noexcept;
 inline constexpr int max_layers = 32;
 inline constexpr int max_frames = 18000;
@@ -168,4 +171,5 @@ float transition(Document&, const CookedSkeletonAsset&, const AnimationClip& out
                  float start, float fade, glm::vec2 velocity, float turn, int mask, const Extension& extra = {});
 void write_document(const std::filesystem::path&, const Document&, const CookedSkeletonAsset&);
 Document read_document(const std::filesystem::path&, const CookedSkeletonAsset&);
+Document decode_document(const nlohmann::json&, const CookedSkeletonAsset&);
 } // namespace nane::soma

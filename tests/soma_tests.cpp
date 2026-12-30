@@ -86,6 +86,13 @@ void check_details(CookedSkeletonAsset rig) {
     const auto detail = tmp.root / "soma77.f32";
     write_detail(detail, extra.rotations);
     extra.rotations = read_detail(detail);
+    const auto hex = encode_detail_hex(extra.rotations);
+    expect(hex.size() == 2 * fs::file_size(detail) && hex.starts_with("0000000000000000000000000000803f"),
+           "SOMA-77 little endian XYZW");
+    expect(decode_detail_hex(hex) == extra.rotations, "SOMA-77 Dev detail round trip");
+    rejects([&] { decode_detail_hex(hex.substr(1)); });
+    rejects([&] { decode_detail_hex("x" + hex.substr(1)); });
+    rejects([&] { decode_detail_hex(std::string(hex.size(), '0')); });
     expect(extra.rotations.size() == 31 && extra.slice(.25f, .75f, 31).contacts[15] == '0', "SOMA-77 slice");
     const auto first = extra.slice(.25f, .75f, 31).rotations.front();
     expect(std::abs(glm::angle(first[5]) - .15f) < .0001f, "Slerp finger sample");

@@ -25,22 +25,34 @@ using V3 = glm::vec3;
 using Id = std::uint32_t;
 using Triangle = std::array<Id,3>;
 using Ring = std::vector<V2>;
-inline constexpr Id max_points = 12000;
-inline constexpr Id max_panels = 16;
+inline constexpr Id max_points = 24000;
+inline constexpr Id max_panels = 24;
 inline constexpr Id max_tile = 256;
-inline constexpr std::array slots{"Upper", "Lower", "Outer"};
-inline constexpr std::array styles{"Vest", "Tunic", "Dress", "Skirt", "Cape", "Blank", "Ball gown", "Jeans", "Hooded jacket"};
+inline constexpr std::array slots{"Upper", "Lower", "Outer", "Footwear", "Headwear", "Gloves", "Neckwear"};
+inline constexpr std::array styles{"Vest", "Tunic", "Dress", "Skirt", "Cape", "Blank", "Ball gown", "Jeans", "Hooded jacket",
+                                  "Shoes", "Winter boots", "Knit beanie", "Trapper hat", "Gloves", "Scarf"};
+inline constexpr Id first_accessory=9;
+// Dependency order for re-fitting, drape capture and playback.
+inline constexpr std::array<Id,slots.size()> fitting_order{3,4,5,1,0,2,6};
+inline constexpr std::array<Id,slots.size()> defaults{0,3,4,9,11,13,14};
+struct Measure {const char* key; const char* label; float low,high,initial;};
+using Dimensions=std::array<float,6>;
+[[nodiscard]] std::span<const Measure> measures(Id style);
 inline constexpr std::array fabrics{"Cotton", "Silk", "Jersey", "Denim", "Taffeta", "Wool", "Tulle",
                                     "Insulated", "Quilted", "Heavy denim"};
-inline constexpr std::array weaves{"Linen", "Denim", "Jersey", "Twill", "Plaid", "Print", "Brocade"};
-inline constexpr std::array names{"cloth_upper", "cloth_lower", "cloth_outer"};
+inline constexpr std::array weaves{"Linen", "Denim", "Jersey", "Twill", "Plaid", "Print", "Brocade", "Wool tartan"};
+inline constexpr std::array names{"cloth_upper", "cloth_lower", "cloth_outer",
+                                 "cloth_footwear", "cloth_headwear", "cloth_gloves", "cloth_neckwear"};
 inline constexpr std::array poses{"Bind", "Sitting", "Arms up", "Step", "Squat", "Clip frame"};
 inline constexpr Id clip_pose=Id(poses.size()-1);
 inline constexpr std::array brushes{"Set", "Add", "Erase", "Smooth"};
 inline constexpr std::array finishes{"Plain", "Jeans front", "Jeans back", "Belt", "Belt back",
-                                     "Zip & welts", "Storm flap", "Ribbed cuff", "Hood facing"};
+                                     "Zip & welts", "Storm flap", "Ribbed cuff", "Hood facing", "Laced leather", "Rubber tread", "Rib knit", "Shearling", "Waxed hide", "Snap strap"};
 [[nodiscard]] constexpr bool below(Id piece,Id edit) {
-    return piece!=edit && (edit==2 || (piece==1 && edit==0));
+    return (edit==0 && piece==1) ||
+           (edit==2 && (piece==0 || piece==1 || piece==4 || piece==5)) ||
+           (edit==1 && piece==3) ||
+           (edit==6 && (piece==0 || piece==2));
 }
 
 // Local pattern coordinates and world placement are Y-up, in metres. Each
@@ -86,6 +98,12 @@ struct Panel {
     int leg{}; // -1/+1 in bind space, zero for non-leg panels.
     int arm{};
     Id finish{};
+    int hand{}; // Project the cut onto the hand surface, +1 left or -1 right.
+    bool pressed{}; // Use the draped guides as the stress-free shape of flexible cloth.
+    bool curved{}; // Smooth transitions through the measured sections.
+    float fringe{}; // Loose yarn at the last cross section, in metres.
+    bool sole{};
+    int forepart{}; // -1/+1 for the two sides of a toe quarter, also on its sole.
     [[nodiscard]] V3 place(V2 local) const;
     [[nodiscard]] float fall(V2 local) const noexcept;
 };
@@ -102,6 +120,15 @@ struct Pin {
     V2 local{};
     V3 target{};
 };
+// Lengths use the same reference millimetres as the last measurements.
+struct Footwear {
+    Id lacing=1, pairs=10, tread=1, rows=11;
+    float cord=4.4f, spread=45, reach=86, eyelet=11.5f, depth=8, gap=5, bevel=1.6f;
+    bool tie=true,compact=false;
+    float cuff=29,welt=4;
+    V3 lace{.79f,.59f,.37f},metal{.64f,.48f,.32f},rubber{.187f,.178f,.16f};
+    bool operator==(const Footwear&) const = default;
+};
 struct Pattern {
     Id slot{};
     bool arm_space{};
@@ -109,6 +136,9 @@ struct Pattern {
     std::vector<Panel> panels;
     std::vector<Seam> seams;
     std::vector<Pin> pins;
+    bool formed{}; // Retain the shaped last instead of relaxing it as loose cloth.
+    Dimensions dimensions{};
+    Footwear footwear{};
     std::optional<Id> block; // Source of the unedited measurement contours.
 };
 struct Point {
@@ -187,6 +217,26 @@ struct Garment {
 };
 using Outfit = std::vector<Garment>;
 using Skin = std::vector<CookedSkinVertex>;
+enum class TrimSurface { cord, brass, tongue, facing, rubber, cuff, welt, count, fringe };
+inline constexpr float shoe_strip=.125f;
+struct GarmentDetails {
+    struct Vertex {
+        V3 p,n,t;
+        V2 uv;
+        Id source;
+        CookedSkinVertex skin;
+        TrimSurface surface;
+        float sign;
+    };
+    std::vector<Vertex> vertices;
+    std::vector<Triangle> faces;
+};
+[[nodiscard]] V3 deform(V3,const CookedSkinVertex&,std::span<const glm::mat4>,float w=1);
+[[nodiscard]] bool has_details(const Pattern&);
+[[nodiscard]] bool has_footwear(const Pattern&);
+[[nodiscard]] GarmentDetails garment_details(const Pattern&,const Sheet&,const ClothShell&,const Skin&);
+[[nodiscard]] nlohmann::json footwear_json(const Footwear&);
+[[nodiscard]] Footwear read_footwear(const nlohmann::json&);
 
 using PoseMix=std::array<float,max_drapes>;
 struct ShapeDelta { V3 position{},normal{},remainder{}; };
@@ -226,13 +276,15 @@ struct Body {
 [[nodiscard]] Body mannequin(const CookedModelAsset& model);
 [[nodiscard]] float arm_clearance(const Outfit&, const CookedSkeletonAsset&, float height);
 [[nodiscard]] Pattern draft(const Body& body, Id style);
+[[nodiscard]] Pattern accessory(const Body&,Id style,const Dimensions&);
+[[nodiscard]] Pattern resize_accessory(const Pattern&,const Body&,const Dimensions&);
 [[nodiscard]] Pattern jeans(const Body&);
 [[nodiscard]] Pattern jacket(const Body&);
 void set_fabric(Fabric&,Id preset);
 void flare(Panel&,float ratio);
 void resize(Pattern&, float height);
 void validate(const Pattern&);
-[[nodiscard]] Sheet cut(const Pattern&);
+[[nodiscard]] Sheet cut(const Pattern&,const Body* body=nullptr);
 [[nodiscard]] std::array<V2,2> ends(const Pattern&, Edge);
 void unpick(Pattern&, Edge);
 void sew(Pattern&, Edge, Edge, bool reverse);
@@ -372,13 +424,14 @@ private:
     struct Patch { Triangle face; V3 normal; float area; };
     struct Hinge { Id a,b,c,d; float strength, length, rebound,retention,memory{}; };
     struct Handle { Id id; V3 target; float weight; };
-    struct Contact { V3 point{}, normal{}; float margin{}; bool rigid{}; };
+    struct Contact { V3 point{}, normal{}; float margin{}; bool rigid{}; float relief{}; };
     Body body_;
     Collider collider_;
     Body support_;
     Id layer_points_{},layer_faces_{},layer_count_{};
     Collider support_collider_;
     std::vector<Contact> outer_contacts_;
+    std::vector<float> trim_relief_; // Per support face, empty for plain cloth.
     std::vector<V3> follow_;
     std::vector<glm::mat4> motion_;
     V3 seat_{}, half_seat_{};

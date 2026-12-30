@@ -1,4 +1,4 @@
-#include "tailoring.hpp"
+#include "tailoring_atlas.hpp"
 #include "character_wardrobe.hpp"
 #include <glm/glm.hpp>
 #include <algorithm>
@@ -6,13 +6,7 @@
 #include <map>
 
 namespace nane::tailoring {
-namespace {
-struct Tile {
-    V2 lo, hi, origin, size;
-    V2 uv(V2 p) const {return origin+size*(p-lo)/(hi-lo);}
-    V2 local(V2 uv) const {return lo+(hi-lo)*(uv-origin)/size;}
-};
-Tile tile(const Pattern& p,Id piece,bool inside=false) {
+PanelTile atlas_tile(const Pattern& p,Id piece,bool inside) {
     V2 lo(4),hi(-4);
     for (auto v:p.panels[piece].rings[0]) {lo=glm::min(lo,v);hi=glm::max(hi,v);}
     Id count=Id(p.panels.size()),index=piece;
@@ -21,9 +15,10 @@ Tile tile(const Pattern& p,Id piece,bool inside=false) {
         ++count;
     }
     const Id columns=Id(std::ceil(std::sqrt(float(count))));
-    const V2 span=1.f/V2(float(columns),float((count+columns-1)/columns));
+    const V2 span=V2(has_footwear(p)?1-shoe_strip:1.f,1)/V2(float(columns),float((count+columns-1)/columns));
     return {lo,hi,(V2(float(index%columns),float(index/columns))+.016f)*span,span*.968f};
 }
+namespace {
 V3 unit(V3 v,V3 fallback) {
     return glm::dot(v,v)>1.e-18f ? glm::normalize(v):fallback;
 }
@@ -58,10 +53,10 @@ WardrobeSlotMesh mesh(const Garment& g,float height) {
         const auto tangent=(u*dv.y-v*du.y)*glm::sign(du.x*dv.y-dv.x*du.y);
         for (Id i:{a,b,c}) tangents[i]+=tangent;
     }
-    std::array<Tile,max_panels> outside{},inside{};
+    std::array<PanelTile,max_panels> outside{},inside{};
     for (Id i=0;i<g.pattern.panels.size();++i) {
-        outside[i]=tile(g.pattern,i);
-        inside[i]=tile(g.pattern,i,true);
+        outside[i]=atlas_tile(g.pattern,i);
+        inside[i]=atlas_tile(g.pattern,i,true);
     }
     result.vertices.reserve(shell.positions.size());
     result.skin_vertices.reserve(shell.positions.size());
@@ -91,6 +86,14 @@ WardrobeSlotMesh mesh(const Garment& g,float height) {
         result.skin_vertices.push_back(g.skin[i]);
     }
     for (auto t:shell.faces) result.indices.insert(result.indices.end(),t.begin(),t.end());
+    const auto details=garment_details(g.pattern,s,shell,g.skin);
+    const auto first=Id(result.vertices.size());
+    for (const auto& v:details.vertices) {
+        const auto p=v.p*(height/g.pattern.height);
+        result.vertices.push_back({{p.x,p.y,p.z},{v.n.x,v.n.y,v.n.z},{v.uv.x,v.uv.y},{v.t.x,v.t.y,v.t.z,v.sign}});
+        result.skin_vertices.push_back(v.skin);
+    }
+    for (auto face:details.faces) for (auto i:face) result.indices.push_back(first+i);
     return result;
 }
 
@@ -133,6 +136,21 @@ V3 swatch(const Fabric& f,V2 local) {
         c=glm::mix(c,gold,std::clamp(1.5f-56.f*thread,0.f,1.f));
         break;
     }
+    case 7: {
+        const auto stripe=[&](float t) {
+            const float d=std::abs(t-.5f);
+            auto yarn=f.color;
+            if (d>.245f) yarn=glm::mix(yarn,V3(.044f,.091f,.092f),.76f);
+            if (d>.353f && d<.419f) yarn*=.53f;
+            if (d<.022f || std::abs(d-.2f)<.008f) yarn=V3(.724f,.617f,.451f);
+            if (std::abs(d-.123f)<.015f || std::abs(d-.081f)<.007f) yarn*=.49f;
+            return yarn;
+        };
+        const float twill=.5f+.19f*std::sin(2480*(pattern.x+pattern.y));
+        c=glm::mix(stripe(q.x),stripe(q.y),twill);
+        c*=1+.23f*dye(pattern*V2(377,511))+.11f*dye(pattern*V2(613,117));
+        break;
+    }
     default: break;
     }
     return c;
@@ -140,7 +158,7 @@ V3 swatch(const Fabric& f,V2 local) {
 namespace {
 // Decorative seam lines and trims are measured on the flat cut and baked
 // into the same UV atlas as the cloth. They add no runtime draw calls.
-V3 detailing(const Panel& piece,const Tile& rect,V2 p,float scale,float aa,V3 color,float& metal) {
+V3 detailing(const Panel& piece,const PanelTile& rect,V2 p,float scale,float aa,V3 color,float& metal) {
     if (!piece.finish) return color;
     float left=rect.lo.x,right=rect.hi.x;
     if (!piece.guides.empty()) {
@@ -178,7 +196,7 @@ V3 detailing(const Panel& piece,const Tile& rect,V2 p,float scale,float aa,V3 co
         metal=std::max(metal,teeth*.76f);
         paint(tint*.62f,cover(std::abs(d)-.012f,.0018f));
     };
-    const auto rib=[&](float h) {
+    const auto cuff_rib=[&](float h) {
         if (bottom>h+.003f) return;
         const float band=std::clamp(.5f+(h-bottom)/aa,0.f,1.f);
         paint(V3(.096f,.149f,.178f)*(.91f+.12f*std::sin(p.x*1155)),band);
@@ -237,7 +255,7 @@ V3 detailing(const Panel& piece,const Tile& rect,V2 p,float scale,float aa,V3 co
             stitch(y-.009f,x);
         }
     } else if (piece.finish==5 || piece.finish==6) {
-        rib(.042f);
+        cuff_rib(.042f);
         const auto shoulder=y-(.176f+.033f*u);
         if (shoulder<0) color*=.88f;
         paint(ink,cover(shoulder,.0035f)*.74f);
@@ -263,15 +281,100 @@ V3 detailing(const Panel& piece,const Tile& rect,V2 p,float scale,float aa,V3 co
                 paint(thread,cover(mark-.014f,.002f));
             }
         } else if (piece.finish==6 && y<.207f && y>.176f+.033f*u) color*=.72f;
-    } else if (piece.finish==7) rib(.052f);
+    } else if (piece.finish==7) cuff_rib(.052f);
     else if (piece.finish==8) {
         paint(ink,cover(x,.022f));
         stitch(x-.019f,y);
         rivet(x-.012f,bottom-.038f,.006f);
+    } else if (piece.finish==9 && piece.hand) {
+        // Work in wrist coordinates so the reinforcement stays in place
+        // when the fingers or cuff are shortened.
+        const float palm=-p.y/scale,across=p.x/scale;
+        const float knuckle=palm-.081f+4.f*across*across;
+        const float grain=dye(p*215.f);
+        color*=.98f+.16f*grain+.09f*dye(p*44.f);
+        color*=1-.36f*glm::smoothstep(.13f,.136f,palm);
+        color*=1-.25f*cover(knuckle,.010f);
+        const float dots=glm::smoothstep(.09f,.25f,glm::fract(across/.0048f));
+        paint(thread,cover(std::abs(knuckle)-.009f,.00078f)*.69f*dots);
+        const auto dart=std::abs(std::remainder(across*(1.05f-2*palm),.015f));
+        if (std::abs(across)<.026f && palm>.019f && knuckle<-.013f) {
+            color*=1-.37f*cover(dart,.0016f);
+            paint(thread*.79f,cover(dart-.0022f,.00065f)*.54f);
+        }
+        color*=1-.36f*cover(palm-.011f,.006f);
+        paint(thread,cover(palm-.015f,.0009f)*dots*.77f);
+    } else if (piece.finish==9) {
+        const float run=piece.forepart?u:1-u;
+        // Pigment wears off the peaks of creases and the edges that rub
+        // against the ground. Keep the instep darker under the facings.
+        const float mottling=dye(p*32.f)+.62f*dye(p*83.f)+.47f*dye(p*240.f);
+        const float pores=dye(p*784.f);
+        const float heel=piece.forepart?0:glm::smoothstep(.08f,.82f,run);
+        const float toe=piece.forepart?glm::smoothstep(.38f,.95f,run):0;
+        const float abrasion=1-glm::smoothstep(.0f,.024f,bottom+.008f*mottling);
+        const float scuff=glm::smoothstep(.18f,.62f,mottling+.25f*pores);
+        const float flex=glm::smoothstep(.032f,.084f,bottom)*(1-glm::smoothstep(.104f,.139f,bottom));
+        const float lines=std::abs(std::sin(172*bottom+5*run+2.1f*std::sin(10*u)+1.9f*mottling));
+        const float wrinkle=(1-glm::smoothstep(.08f,.46f,lines))*flex;
+        color*=.92f+.27f*mottling+.11f*pores+.12f*glm::smoothstep(.0f,.046f,y);
+        color*=1-.22f*wrinkle;
+        color*=.71f+.29f*glm::smoothstep(.0f,.008f,bottom);
+        const float wear=(.2f+.46f*abrasion+.27f*toe+.12f*heel)*scuff;
+        color=glm::mix(color,glm::sqrt(tint)*V3(1,.90f,.81f),wear);
+        // The heel counter stops at the waist, leaving an uninterrupted
+        // toe box. Two rows of lockstitch follow the sweeping quarter.
+        const auto seam=[&](float d,float along,float inside) {
+            const float pitch=glm::smoothstep(.12f,.27f,glm::fract(along/.0048f));
+            color*=1-.53f*cover(d,.0012f);
+            color*=1-.12f*(1-glm::smoothstep(-.001f,.008f,d*inside));
+            for (float bias:{.0035f,.0066f})
+                paint(thread*.94f,cover(d*inside+bias,.00073f)*(.26f+.68f*pitch));
+        };
+        if (!piece.forepart) {
+            seam(bottom+.006f-.073f*glm::smoothstep(0.f,.87f,run),x,-1.f);
+            seam(x-.014f,y,1.f);
+        } else {
+            // Concave lower end of the eyestay, curving back to the welt.
+            const float edge=glm::smoothstep(.0f,.097f,bottom);
+            const float a=x-glm::mix(.017f,std::max(.023f,w-.033f),edge);
+            seam(a,y+.43f*x,1.f);
+            if (y<.09f) color*=.74f+.26f*glm::smoothstep(.014f,.042f,w-x);
+        }
+    } else if (piece.finish==10) {
+        const float contact=piece.guides.size()>2?(rect.hi.y-piece.guides[2].y)/scale:.027f;
+        const float layer=contact*.43f;
+        color*=1.3f-.54f*glm::smoothstep(layer-.001f,layer+.001f,y);
+        paint(tint*.45f,cover(y-layer,.0012f));
+        paint(tint*1.6f,cover(y-layer+.0025f,.0008f));
+    } else if (piece.finish==11) {
+        const float rib=std::remainder(p.x/scale,.0075f);
+        const float ply=std::sin(1570*y+1140*std::abs(rib));
+        const float heather=dye(p*V2(465,202))+.51f*dye(p*V2(141,65));
+        color*=1.08f+.16f*ply+.31f*heather-.4f*cover(rib,.0012f);
+        color*=.87f+.13f*glm::smoothstep(.0f,.006f,std::min(y,bottom));
+    } else if (piece.finish==12) {
+        const float clump=dye(p*112.f)+.75f*dye(p*293.f);
+        const float fibre=dye(p*V2(1000,340)+V2(clump,0));
+        color*=.98f+.37f*clump+.38f*fibre;
+        color*=.79f+.21f*glm::smoothstep(.0f,.007f,std::min(y,bottom));
+    } else if (piece.finish==13) {
+        const auto side=std::min(x,w-x);
+        color*=.97f+.27f*dye(p*62.f)+.15f*dye(p*457.f);
+        color*=.53f+.47f*glm::smoothstep(.0f,.0026f,side);
+        const float st=glm::smoothstep(.10f,.28f,glm::fract(y/.0049f));
+        paint(tint*1.63f,cover(side-.0045f,.00084f)*st);
+    } else if (piece.finish==14) {
+        color*=.94f+.22f*dye(p*201.f);
+        const float st=glm::smoothstep(.10f,.24f,glm::fract(y/.0042f));
+        paint(thread,cover(std::min(x,w-x)-.002f,.00054f)*st*.72f);
+        rivet(x-.5f*w,y-.011f,.0047f);
+        rivet(x-.5f*w,bottom-.0105f,.0043f);
+        paint(tint*.28f,cover(std::hypot(x-.5f*w,bottom-.0105f),.0024f));
     }
     return color;
 }
-void finish_edges(BakedPbrTextureSet& out,const Pattern& p,Id i,const Tile& tile) {
+void finish_edges(BakedPbrTextureSet& out,const Pattern& p,Id i,const PanelTile& tile) {
     const auto& panel=p.panels[i];
     if (!panel.topstitch && panel.binding<=0) return;
     const float size=float(out.width);
@@ -288,6 +391,8 @@ void finish_edges(BakedPbrTextureSet& out,const Pattern& p,Id i,const Tile& tile
     for (Id r=0;r<panel.rings.size();++r) for (Id k=0;k<panel.rings[r].size();++k) {
         const Edge edge{i,r,k};
         const bool sewn=std::ranges::any_of(p.seams,[&](const Seam& s){return s.a==edge || s.b==edge;});
+        // Leave the middle of the vamp continuous below the tongue.
+        if (panel.forepart && !panel.sole && !r && k && k<panel.guides.size()) continue;
         const float width=sewn?(panel.topstitch?.0055f:0.f):panel.binding;
         if (width<=0) continue;
         const auto [a,b]=ends(p,edge);
@@ -335,7 +440,7 @@ BakedPbrTextureSet make_atlas(const Pattern& p,Id resolution,bool pbr) {
     const auto paint_panel=[&](Id i,bool inside) {
         const auto& panel=p.panels[i];
         const auto& f=panel.fabric;
-        const auto t=tile(p,i,inside);
+        const auto t=atlas_tile(p,i,inside);
         const auto gutter=t.size*(.016f/.968f);
         const auto a=t.origin-gutter,b=t.origin+t.size+gutter;
         for (Id y=bound(1-b.y);y<bound(1-a.y);++y) for (Id x=bound(a.x);x<bound(b.x);++x) {
@@ -358,7 +463,17 @@ BakedPbrTextureSet make_atlas(const Pattern& p,Id resolution,bool pbr) {
             for (int j=0;j<3;++j) out.base_color_rgba[k+j]=byte(c[j]);
             if (!pbr) continue;
             V2 slope(.105f*thread,.11f*std::cos(2.3f*x)*std::sin(2.7f*y));
-            if (diagonal) {
+            if (!inside && (panel.finish==11 || panel.finish==12 || panel.finish==13 ||
+                             (panel.finish==9 && !panel.hand))) {
+                const V2 fibre=V2(grain(x,y),grain(y,x));
+                slope=fibre*(panel.finish==12?.89f:.36f);
+                if (panel.finish==11) {
+                    const auto q=v*(1.78f/p.height);
+                    const float rib=std::remainder(q.x,.0075f);
+                    const float knit=std::cos(-1570*q.y+1140*std::abs(rib));
+                    slope+=V2(-.41f*std::sin(837.76f*q.x)-.12f*glm::sign(rib)*knit,.19f*knit);
+                }
+            } else if (diagonal) {
                 const V2 wave=f.weave==1?V2(1,.74f)*1850.f:V2(1,-2)*345.f;
                 const auto rate=wave*(.12f/f.repeat);
                 const float amplitude=.095f*(1-glm::smoothstep(1.3f,3.2f,glm::length(rate*pixel)));
@@ -376,6 +491,87 @@ BakedPbrTextureSet make_atlas(const Pattern& p,Id resolution,bool pbr) {
         paint_panel(i,false);
         if (p.panels[i].fabric.lined()) paint_panel(i,true);
     }
+    if (has_footwear(p)) {
+        const auto& f=p.footwear;
+        const auto quarter=std::ranges::find_if(p.panels,[](const Panel& q){return q.forepart && !q.sole;});
+        const auto leather=quarter==p.panels.end()?V3(.3f):quarter->fabric.color;
+        const auto thread=quarter==p.panels.end()?V3(.6f):quarter->thread;
+        for (Id y=0;y<size;++y) for (Id x=bound(1-shoe_strip);x<size;++x) {
+            const float u=(((x+.5f)/size-1)/shoe_strip+.94f)/.88f;
+            const float band=(1-(y+.5f)/size)*float(TrimSurface::count);
+            const float v=(glm::fract(band)-.06f)/.88f;
+            auto c=leather;
+            const auto noise=grain(x,y);
+            float rough=.57f,metal=0,ao=1.f;
+            V2 bump(.18f*noise,.18f*grain(y,x));
+            switch (TrimSurface(Id(band))) {
+            case TrimSurface::cord: {
+                const float pick=std::sin(50.26548f*u+85*v);
+                const float twill=std::sin(75.4f*u-120*v);
+                const auto fleck=glm::smoothstep(.57f,.89f,std::sin(12.56637f*u+20*v));
+                c=f.lace*(1.11f+.12f*pick+.1f*twill+.17f*noise-.68f*fleck);
+                c+=f.lace*.32f*glm::smoothstep(.91f,1.f,pick);
+                bump+=V2(.16f*pick,.15f*twill);
+                rough=.79f;
+                break;
+            }
+            case TrimSurface::brass:
+                ao=.43f+.57f*glm::smoothstep(.03f,.38f,1-v);
+                c=f.metal*(.97f+.14f*noise)*(pbr?1.f:ao*(.86f+.31f*std::sin(11*u+v*7)));
+                metal=.84f;rough=.32f;
+                break;
+            case TrimSurface::facing: {
+                const float d=std::abs(u-.5f);
+                const float st=1-glm::smoothstep(.014f,.036f,std::abs(d-.273f));
+                const float stitch=glm::smoothstep(.12f,.23f,glm::fract(v*41));
+                c=glm::mix(leather*(1.14f-.5f*glm::smoothstep(.26f,.48f,d)),thread,st*stitch*.91f);
+                rough=.45f;
+                break;
+            }
+            case TrimSurface::tongue: {
+                const float stitch=1-glm::smoothstep(.001f,.0035f,std::abs(v-.055f));
+                c*=.69f+.12f*std::cos(7*(u-.5f))+.10f*noise;
+                c=glm::mix(c,thread*.72f,stitch*glm::smoothstep(.15f,.33f,glm::fract(u*12)));
+                rough=.66f;
+                break;
+            }
+            case TrimSurface::cuff: {
+                const float crease=std::abs(v-.60f);
+                c=leather*V3(.31f,.42f,.61f)*(.95f+.20f*noise+.1f*dye(V2(u,v)*8.f));
+                c*=.62f+.38f*glm::smoothstep(0.f,.036f,crease);
+                const float st=1-glm::smoothstep(.006f,.024f,std::abs(v-.81f));
+                c=glm::mix(c,thread*.74f,st*glm::smoothstep(.15f,.28f,glm::fract(u*18)));
+                rough=.52f;
+                break;
+            }
+            case TrimSurface::welt: {
+                c=leather*V3(.84f,.88f,.92f)*(.82f+.25f*noise);
+                c*=1-.36f*glm::smoothstep(.57f,.65f,v);
+                const float st=1-glm::smoothstep(.035f,.105f,std::abs(v-.44f));
+                c=glm::mix(c,thread*1.12f,st*glm::smoothstep(.09f,.23f,glm::fract(u*28)));
+                rough=.64f;
+                break;
+            }
+            case TrimSurface::rubber:
+                ao=.62f+.38f*glm::smoothstep(0.f,.45f,v);
+                c=f.rubber*(pbr?1.f:ao);
+                rough=.78f;
+                break;
+            default: break;
+            }
+            const auto normal=glm::normalize(V3(bump,1));
+            const Id k=(y*size+x)*4;
+            for (int j=0;j<3;++j) {
+                out.base_color_rgba[k+j]=byte(c[j]*(1+.085f*noise));
+                if (pbr) out.normal_rgba[k+j]=byte(.5f+.5f*normal[j]);
+            }
+            if (pbr) {
+                out.metallic_roughness_rgba[k]=byte(ao);
+                out.metallic_roughness_rgba[k+1]=byte(rough+.09f*noise);
+                out.metallic_roughness_rgba[k+2]=byte(metal);
+            }
+        }
+    }
     return out;
 }
 } // namespace
@@ -387,8 +583,8 @@ BakedPbrTextureSet textures(const Garment& g,Id resolution) {
     shell.build(g.pattern,s);
     std::vector<V2> ao(s.points.size());
     shell.occlusion(s,ao);
-    std::array<Tile,max_panels> tiles{};
-    for (Id i=0;i<g.pattern.panels.size();++i) tiles[i]=tile(g.pattern,i);
+    std::array<PanelTile,max_panels> tiles{};
+    for (Id i=0;i<g.pattern.panels.size();++i) tiles[i]=atlas_tile(g.pattern,i);
     const auto uv=[&](Id i) {
         const auto& v=s.points[i];
         const auto p=tiles[v.panel].uv(v.local);
@@ -419,10 +615,10 @@ BakedPbrTextureSet textures(const Garment& g,Id resolution) {
 std::vector<std::uint8_t> preview_atlas(const Pattern& p,const Sheet& s,Id resolution,std::vector<V2>& uv,
                                         std::span<V2> lining_uv) {
     auto map=make_atlas(p,resolution,false);
-    std::array<Tile,max_panels> atlas{},inner{};
+    std::array<PanelTile,max_panels> atlas{},inner{};
     for (Id i=0;i<p.panels.size();++i) {
-        atlas[i]=tile(p,i);
-        inner[i]=tile(p,i,true);
+        atlas[i]=atlas_tile(p,i);
+        inner[i]=atlas_tile(p,i,true);
     }
     uv.clear();
     uv.reserve(s.points.size());

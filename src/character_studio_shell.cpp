@@ -417,6 +417,21 @@ struct ViewportRay final {
     return std::filesystem::current_path();
 }
 
+[[nodiscard]] std::filesystem::path character_by_slug(
+    const std::filesystem::path& project, std::string_view name) {
+    const auto slug=sanitize_character_slug(name);
+    const auto package=default_character_package_path(project,slug);
+    if (!binary_store(project) || std::filesystem::is_regular_file(package)) return package;
+    const auto entry="characters/"+slug+"/"+slug+".naneasset.json";
+    const auto model=project/"assets"/entry;
+    if (std::filesystem::is_regular_file(project/"art/studio/characters"/(slug+".nanestudio")) ||
+        std::filesystem::is_regular_file(model)) return model;
+    // A catalog switch can precede the first archive rename. Resolve through
+    // the same logical path as a direct open so recovery runs before preview.
+    const auto view=binary_view(project/"assets");
+    return view && view->lookup(entry) ? model : package;
+}
+
 [[nodiscard]] std::string path_utf8(const std::filesystem::path& path) {
     const auto bytes = path.generic_u8string();
     return {bytes.begin(), bytes.end()};
@@ -767,11 +782,16 @@ bool CharacterStudioShell::parse_cli_args(
     if (out_args.character_path.empty() && !out_args.character_slug.empty()) {
         out_args.project_directory =
             resolve_default_project_directory(out_args.project_directory);
-        out_args.character_path =
-            default_character_package_path(out_args.project_directory, out_args.character_slug);
     } else if (out_args.project_directory.empty() && !out_args.character_path.empty()) {
-        std::filesystem::path parent = out_args.character_path.parent_path();
-        if (parent.filename() == "characters" && parent.has_parent_path()) {
+        std::filesystem::path parent = std::filesystem::absolute(out_args.character_path).parent_path();
+        if (out_args.character_path.extension()==".nanestudio" && parent.filename()=="characters" &&
+            parent.parent_path().filename()=="studio" && parent.parent_path().parent_path().filename()=="art") {
+            parent=parent.parent_path().parent_path().parent_path();
+        } else if (ImportedCharacter::accepts(out_args.character_path)) {
+            for (auto dir=parent;dir!=dir.root_path();dir=dir.parent_path()) {
+                if (dir.filename()=="assets") { parent=dir.parent_path(); break; }
+            }
+        } else if (parent.filename() == "characters" && parent.has_parent_path()) {
             parent = parent.parent_path();
         }
         out_args.project_directory =
@@ -797,9 +817,19 @@ int CharacterStudioShell::run(
         tool.print_cli_help();
         return 0;
     }
+    if (dev_asset_path(args.project_directory) ||
+        (!args.screenshot_path.empty() && dev_asset_path(args.screenshot_path))) {
+        std::cerr << "Dev V2: pass --project <project-root> and keep exports outside assets/. Use save_character to publish.\n";
+        return 2;
+    }
+    if (!args.has_flag("dry-run")) recover_dev_templates(args.project_directory);
+    if (args.character_path.empty() && !args.character_slug.empty())
+        args.character_path = args.explicit_character ?
+            character_by_slug(args.project_directory,args.character_slug) :
+            default_character_package_path(args.project_directory,args.character_slug);
     if (args.cli_mode || args.has_flag("dry-run")) {
-        if (ImportedCharacter::accepts(args.character_path)) {
-            std::cerr << "Open .naneasset.json in the editor without --cli or --dry-run.\n";
+        if (ImportedCharacter::accepts(args.character_path) || args.character_path.extension()==".nanestudio") {
+            std::cerr << "Open the model or .nanestudio archive without --cli or --dry-run. Use --mcp-stdio and save_character to publish.\n";
             return 2;
         }
         return tool.run_cli(args);
@@ -1034,6 +1064,7 @@ void CharacterStudioShell::initialize_gui(
     const CharacterStudioCliArgs& args,
     ICharacterStudioTool& tool) {
     project_directory_ = resolve_default_project_directory(args.project_directory);
+    motion_.dev.initialize(project_directory_);
     character_path_ = args.character_path.empty()
         ? default_character_package_path(project_directory_, args.character_slug)
         : args.character_path;
@@ -1048,6 +1079,8 @@ void CharacterStudioShell::initialize_gui(
     mcp_stdio_enabled_ = args.mcp_stdio;
 
     std::string err;
+    if (dev_asset_path(character_path_) && !ImportedCharacter::accepts(character_path_))
+        throw std::runtime_error("Dev V2 assets are virtual. Open the editable package under characters/ or use new_character.");
     if (!preview_temp_dir_.create(tool.meta().tool_id, err)) {
         throw std::runtime_error(err);
     }
@@ -1059,7 +1092,7 @@ void CharacterStudioShell::initialize_gui(
         refresh_project_characters();
         if (!project_characters_.empty()) character_path_ = project_characters_.front().path;
     }
-    if (ImportedCharacter::accepts(character_path_)) {
+    if (ImportedCharacter::accepts(character_path_) || character_path_.extension()==".nanestudio") {
         if (!load_character_file(character_path_, tool, err)) throw std::runtime_error(err);
     } else if (browse && project_characters_.empty()) {
         package_ = make_default_character_package("new_character","New Character");
@@ -1844,13 +1877,40 @@ bool CharacterStudioShell::load_character_file(
     std::string& error) {
     if (motion_.process) { error = "Wait for the animation job or cancel it."; return false; }
     auto path = selected;
+    if (motion_.dev.workspace && !selected.empty() && selected.is_relative() && ImportedCharacter::accepts(selected)) {
+        if (*selected.begin()=="characters") path=project_directory_/"assets"/selected;
+        if (*selected.begin()=="assets") path=project_directory_/selected;
+    }
+    if (path.extension()==".nanestudio") {
+        const auto logical=project_directory_/"assets/characters"/path.stem()/(path.stem().wstring()+L".naneasset.json");
+        std::error_code ec;
+        if (!motion_.dev.workspace || !std::filesystem::equivalent(path,motion_.dev.archive(logical),ec)) {
+            error="Select this Dev V2 project's art/studio/characters/<slug>.nanestudio archive.";
+            set_status(error,EditorTone::danger);
+            return false;
+        }
+        path=logical;
+    }
+    if (motion_.dev.workspace && ImportedCharacter::accepts(path)) {
+        path=std::filesystem::absolute(path).lexically_normal();
+        try {
+            const auto local=motion_.dev.open(path);
+            const auto package=project_directory_/"characters"/(path.stem().stem().wstring()+L".nanechar.json");
+            if (local==path && path.parent_path()==project_directory_/"assets/characters"/path.stem().stem() &&
+                std::filesystem::is_regular_file(package)) path=package;
+        } catch (const std::exception& e) {
+            error=e.what();
+            set_status(error,EditorTone::danger);
+            return false;
+        }
+    }
     CharacterPackage loaded{};
     std::optional<ImportedCharacter> model;
     bool opening_portrait = false;
     bool new_document = false;
     // Prefer the editable document when opening a linked portrait or a Studio
     // cook. A name match alone must never swap in an unrelated character.
-    if (ImportedCharacter::accepts(selected)) {
+    if (ImportedCharacter::accepts(selected) && !motion_.dev.workspace) {
         const auto filename = selected.stem().stem().wstring() + L".nanechar.json";
         const auto folder = selected.parent_path();
         const auto source = folder / "source" / filename;
@@ -2117,7 +2177,7 @@ void CharacterStudioShell::choose_document(ICharacterStudioTool& tool, bool link
     dialog.nMaxFile = static_cast<DWORD>(path.size());
     dialog.lpstrTitle = link_head ? L"Link a GNM OpenXR portrait to this body" : L"Open character or import a Nane model";
     dialog.lpstrFilter = link_head ? L"GNM portrait\0*.naneasset.json\0" :
-                         L"Characters and models\0*.nanechar.json;*.naneasset.json;*.blend\0"
+                         L"Characters and models\0*.nanechar.json;*.nanestudio;*.naneasset.json;*.blend\0"
                          L"Human Generator\0*.blend\0"
                          L"Nane models\0*.naneasset.json\0Character packages\0*.nanechar.json\0";
     dialog.lpstrInitialDir = project_directory_.c_str();
@@ -2195,7 +2255,7 @@ void CharacterStudioShell::draw_gnm_wardrobe(bool properties) {
     using namespace tailoring;
     if (!imported_ || !motion_.has_body) return;
     if (motion_.profile_path.empty()) {
-        ImGui::TextWrapped("Open this GNM Body inside project assets to edit its wardrobe.");
+        ImGui::TextWrapped("Open the editable GNM Body to edit its wardrobe. Dev V2 needs the matching .nanestudio archive.");
         return;
     }
     ImGui::BeginDisabled(!tailoring_available() || tailoring_.has_value());
@@ -2586,8 +2646,10 @@ bool CharacterStudioShell::render_gui_frame(
             motion_.draw_generation(*this);
         } else if (motion_.process) {
             if (ImGui::Button("Cancel")) {
+                const bool capture=motion_.capturing();
                 motion_.stop();
                 motion_dir_.reset();
+                if (capture) motion_.check_capture_models();
                 motion_.notice.clear();
             }
             ImGui::SameLine();
@@ -3501,11 +3563,12 @@ void CharacterStudioShell::process_mcp_commands(
         } else if (method == "tools/list") {
             const Json clip_name_schema = {
                 {"type","object"}, {"properties", {{"name", {{"type","string"}}}}}, {"required", {"name"}}};
+            const Json gemx_backend={{"type","string"},{"enum",{"auto","cpu","directml","cuda"}}};
             Json tools = Json::array({
                 {{"name", "get_character_summary"}, {"description", "Inspect current character metadata & stats"}},
                 StudioSoma::tool_schema(),
                 groom_schema(),
-                {{"name","tailoring"},{"description","Fit cloth on a template or GNM Body. Actions include open, pattern, recut, fabric, step, grab, pin, pose, weights, learn, capture, refine, remove_capture, fit, bake, remove, cancel, state. Use fabric to set a preset or properties on the current cut (optional panel index). Thickness, lining, fill and quilt pitch in metres, ease as a fraction. Use pose with drape and steps for Bind, Sitting, Arms up, Step, Squat or an animation clip and time. Paint a bone at point via Set/Add/Erase/Smooth or learn weights from a drape. Capture settled cloth to keep pose shapes and lower layers. Use pose with drape=false and corrected=true to inspect them. Use refine at an intermediate blend to project a corrected drape or remove_capture with a sample index. Bake options for GNM Body include full_body, pose_clips and include_clip for the selected animation. Use material for GNM tint or fabric, slot 0 upper, 1 lower, 2 outer."},
+                {{"name","tailoring"},{"description","Fit cloth on a template or GNM Body. Actions include open, pattern, recut, measure, footwear, fabric, step, grab, pin, pose, weights, learn, capture, refine, remove_capture, fit, bake, remove, cancel, state. Use fabric to set a preset or properties on the current cut (optional panel index). Thickness, lining, fill and quilt pitch in metres, ease as a fraction. Use pose with drape and steps for Bind, Sitting, Arms up, Step, Squat or an animation clip and time. Paint a bone at point via Set/Add/Erase/Smooth or learn weights from a drape. Capture settled cloth to keep pose shapes and lower layers. Use pose with drape=false and corrected=true to inspect them. Use refine at an intermediate blend to project a corrected drape or remove_capture with a sample index. Bake options for GNM Body include full_body, pose_clips and include_clip for the selected animation. Use material for GNM tint or fabric, slot 0 upper, 1 lower, 2 outer, 3 footwear, 4 headwear, 5 gloves, 6 neckwear. Use measure with dimensions in mm on the 178 cm block. Use footwear with a footwear object for lacing (0 none, 1 cross, 2 bars), pairs, spread, reach, eyelet, cord, tie, lace, metal, tread (0 smooth, 1 chevron, 2 blocks), rows, depth, gap, bevel, rubber, cuff, welt, compact. For formed items use drape=false."},
                   {"inputSchema",{{"type","object"},{"properties",{{"action",{{"type","string"}}},
                     {"fabric",{{"type","string"}}},{"tint",{{"type","array"},{"minItems",3},{"maxItems",3}}},
                     {"panel",{{"type","integer"},{"minimum",0}}},{"surface",{{"type","boolean"}}},
@@ -3517,6 +3580,7 @@ void CharacterStudioShell::process_mcp_commands(
                     {"softness",{{"type","number"}}},{"crease",{{"type","number"}}},
                     {"stretch",{{"type","number"}}},{"weft",{{"type","number"}}},{"bend",{{"type","number"}}},
                     {"density",{{"type","number"}}},{"damping",{{"type","number"}}},{"recovery",{{"type","number"}}},
+                    {"wireframe",{{"type","boolean"}}},{"dimensions",{{"type","object"}}},{"footwear",{{"type","object"}}},
                     {"style",{{"type","string"}}},{"slot",{{"type","integer"}}},{"steps",{{"type","integer"}}},
                     {"pose",{{"type","string"}}},{"blend",{{"type","number"}}},{"drape",{{"type","boolean"}}},
                     {"clip",{{"type","string"}}},{"time",{{"type","number"}}},
@@ -3564,6 +3628,15 @@ void CharacterStudioShell::process_mcp_commands(
                     {"gain",{{"type","number"},{"minimum",.25},{"maximum",2}}}}},
                     {"required",{"path"}}}}},
                 {{"name", "preview_animation"}, {"description", "Preview a named project clip"}, {"inputSchema", clip_name_schema}},
+                {{"name","cancel_gemx"},{"description","Cancel an active GEM-X job. Keep installed models and completed takes."}},
+                {{"name","setup_gemx"},{"description","Install and verify GEM-X locally. Poll animation_state."},
+                    {"inputSchema",{{"type","object"},{"properties",{{"backend",gemx_backend}}}}}},
+                {{"name","capture_gemx"},{"description","Capture one performer from a local video to SOMA-77. Installs missing models. Times in seconds, length 0 uses up to 60 s. Poll animation_state until idle. Opens SOMA unless edit=false."},
+                    {"inputSchema",{{"type","object"},{"properties",{
+                        {"source",{{"type","string"}}},{"name",{{"type","string"}}},{"backend",gemx_backend},
+                        {"start",{{"type","number"},{"minimum",0}}},{"duration",{{"type","number"},{"minimum",0},{"maximum",60}}},
+                        {"camera",{{"type","string"},{"enum",{"static","background"}}}},{"edit",{{"type","boolean"}}}}},
+                        {"required",{"source"}}}}},
                 {{"name","import_soma"},{"description","Import a SOMA-30 or SOMA-77 NPZ take. Poll animation_state until ready."},
                     {"inputSchema",{{"type","object"},{"properties",{{"source",{{"type","string"}}},{"name",{{"type","string"}}}}},{"required",{"source"}}}}},
                 {{"name", "export_soma"}, {"description", "Export selected SOMA take as NPZ. Poll animation_state for soma_output."}},
@@ -3586,13 +3659,13 @@ void CharacterStudioShell::process_mcp_commands(
                 {{"name", "pull_cascadeur"}, {"description", "Import the current edit.casc scene as a separate clip"}},
                 {{"name", "import_cascadeur"}, {"description", "Load edited FBX as a new take"}},
                 {{"name", "save_take"}, {"description", "Save a new clip with optional trimming, speed, loop and in_place"}},
-                {{"name", "load_character"}, {"description", "Open .nanechar.json or .naneasset.json by path, or a package by slug"},
+                {{"name", "load_character"}, {"description", "Open a source package, .nanestudio archive or logical characters/<slug>/<slug>.naneasset.json. For Dev V2 use new_character and save_character. Never write loose files in assets/."},
                  {"inputSchema", {{"type","object"}, {"properties",{
                     {"path",{{"type","string"}}}, {"slug",{{"type","string"}}}, {"discard_changes",{{"type","boolean"}}}}}}}},
                 {{"name", "new_character"}, {"description", "Create GNM Body by default, or specify a Studio base_model"}},
                 {{"name", "edit_gnm_body"}, {"description", "Preview updated GNM Body params, then save_character"}},
                 {{"name", "set_workspace_tab"}, {"description", "Switch active workspace (gen|outfit|act|cook)"}},
-                {{"name", "save_character"}, {"description", "Save the editable character and update its game model. Imported morph-only poses save to .nanepose.json."}},
+                {{"name", "save_character"}, {"description", "Save the editable character. Dev V2 publishes through VFS and preserves GNM history in .nanestudio. game_model is a logical path, never unpack into assets/."}},
                 {{"name", "set_morph"}, {"description", "Pin an imported morph, or release it with null"},
                  {"inputSchema", {{"type","object"}, {"properties",{
                     {"name", {{"type","string"}}},
@@ -3656,6 +3729,14 @@ void CharacterStudioShell::process_mcp_commands(
         } else if (call_name == "set_viewport_layout") {
             set_four_views(call_args.contains("layout") && call_args["layout"] == 4);
             send_ok(motion_.summary(*this));
+        } else if (call_name=="cancel_gemx") {
+            if (motion_.capturing()) {
+                motion_.stop();
+                motion_dir_.reset();
+                motion_.check_capture_models();
+                motion_.notice="GEM-X cancelled";
+                send_ok(motion_.summary(*this));
+            } else send_err(-32000,"No active GEM-X job.");
         } else if (motion_.process && call_name != "request_quit" && call_name != "get_character_summary") {
             send_err(-32000,"Animation worker busy");
         } else if (call_name == "restore_original_head") {
@@ -3692,6 +3773,22 @@ void CharacterStudioShell::process_mcp_commands(
             motion_.set_removed(*this,call_args["name"].get<std::string>(),call_name=="remove_animation");
             if (motion_.last_error.empty()) send_ok(motion_.summary(*this));
             else send_err(-32000,motion_.last_error);
+        } else if (call_name=="setup_gemx" || call_name=="capture_gemx") {
+            try {
+                motion_.page=StudioPanel::animations;
+                Json job={{"action",call_name=="setup_gemx" ? "gemx_setup" : "gemx"},
+                          {"backend",call_args.value("backend","auto")}};
+                if (call_name=="capture_gemx") {
+                    job["source"]=call_args.at("source").get<std::string>();
+                    job["name"]=call_args.value("name","capture");
+                    job["start"]=call_args.value("start",0.);
+                    job["duration"]=call_args.value("duration",0.);
+                    job["camera"]=call_args.value("camera","static");
+                    job["edit"]=call_args.value("edit",true);
+                }
+                if (motion_.start(*this,std::move(job))) send_ok(motion_.summary(*this));
+                else send_err(-32000,motion_.last_error);
+            } catch (const std::exception& e) { send_err(-32602,e.what()); }
         } else if (call_name == "preview_animation" || call_name == "generate_take" || call_name == "layer_face" || call_name=="export_soma" || call_name=="import_soma" ||
                    call_name == "export_cascadeur" || call_name == "import_blend" ||
                    call_name == "pull_cascadeur" || call_name == "import_cascadeur" || call_name == "save_take") {
@@ -3757,16 +3854,23 @@ void CharacterStudioShell::process_mcp_commands(
                     {"slug", motion_.has_body ? package_.identity.slug : doc.name}, {"display_name", package_.identity.display_name},
                     {"workspace", motion_.page == StudioPanel::wardrobe ? "outfit" : motion_.has_body ? "gnm_body" : "imported"},
                     {"character_path", path_utf8(character_path_)},
-                    {"project_directory", path_utf8(project_directory_)}, {"pose_path", path_utf8(doc.pose_path)},
+                    {"project_directory", path_utf8(project_directory_)},
+                    {"pose_path", path_utf8(motion_.binary_project ? motion_.dev.archive(character_path_) : doc.pose_path)},
                     {"vertex_count", doc.vertex_count}, {"triangle_count", doc.triangle_count},
                     {"bone_count", doc.skeleton.bones.size()}, {"submesh_count", doc.parts.size()},
                     {"default_clips", std::move(clips)}, {"morphs", std::move(morphs)},
                     {"clip", preview_clip_name_}, {"time", preview_time_}, {"paused", preview_paused_},
                     {"dirty", package_dirty_},
                 };
+                if (motion_.binary_project && !motion_.profile_path.empty()) {
+                    summary["game_model"] = path_utf8(character_path_);
+                    summary["source_archive"] = path_utf8(motion_.dev.archive(character_path_));
+                }
                 if (!package_.gnm_head.empty()) {
-                    summary["gnm_head"] = path_utf8(package_.gnm_head);
-                    summary["studio_model"] = path_utf8(doc.pose_path.parent_path()/"studio.naneasset.json");
+                    if (!motion_.binary_project) {
+                        summary["gnm_head"] = path_utf8(package_.gnm_head);
+                        summary["studio_model"] = path_utf8(doc.pose_path.parent_path()/"studio.naneasset.json");
+                    }
                     summary["game_model"] = path_utf8(motion_.game_model(*this));
                     summary["rig_bones"] = doc.skeleton.bones.size() - doc.controls.size();
                 }
@@ -3776,9 +3880,11 @@ void CharacterStudioShell::process_mcp_commands(
                 const auto& slug = package_.identity.slug;
                 const auto game = project_directory_/"assets/characters"/slug/(slug+".naneasset.json");
                 std::error_code ec;
-                if (std::filesystem::is_regular_file(game,ec)) summary["game_model"] = path_utf8(game);
+                if (std::filesystem::is_regular_file(game,ec) || (motion_.dev.workspace && last_cook_report_))
+                    summary["game_model"] = path_utf8(game);
                 if (!package_.gnm_head.empty()) {
-                    summary["gnm_head"] = path_utf8(package_.gnm_head);
+                    summary["gnm_head"] = path_utf8(package_.portrait_source && package_.portrait_source->head()==package_.gnm_head ?
+                        package_.portrait_source->file : package_.gnm_head);
                     summary["clip"] = preview_clip_name_;
                     summary["clips"] = Json::array();
                     for (const auto& clip : preview_clips_) summary["clips"].push_back(clip.name);
@@ -3865,7 +3971,7 @@ void CharacterStudioShell::process_mcp_commands(
             if (!path_str.empty()) {
                 target_path = std::filesystem::path(std::u8string(path_str.begin(), path_str.end()));
             } else if (!slug_str.empty()) {
-                target_path = default_character_package_path(project_directory_, slug_str);
+                target_path = character_by_slug(project_directory_, slug_str);
             } else {
                 send_err(-32602, "load_character requires 'path' or 'slug'.");
                 continue;
@@ -3948,10 +4054,14 @@ void CharacterStudioShell::process_mcp_commands(
             });
         } else if (call_name == "save_character") {
             std::string err;
-            const bool revision = motion_.pending_import(*this);
+            const bool revision = imported_ && motion_.saves_game_model(*this);
             if (save_character(err)) {
                 Json result = {{"saved", true}, {"path", path_utf8(revision ? motion_.profile_path :
                     imported_ ? imported_->pose_path : character_path_)}};
+                if (imported_ && motion_.binary_project) {
+                    result["path"] = path_utf8(motion_.dev.archive(character_path_));
+                    result["game_model"] = path_utf8(character_path_);
+                }
                 if (imported_ && (motion_.has_body || motion_.source.contains("original_model")))
                     result["game_model"] = path_utf8(character_path_);
                 else if (!imported_ && last_cook_report_)

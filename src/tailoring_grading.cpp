@@ -58,11 +58,15 @@ void grade_panel(Panel& panel,const Panel& from,const Panel& to,std::span<Pin> p
 }
 } // namespace
 
+static Pattern reference(const Pattern& p,const Body& b) {
+    return *p.block>=first_accessory?accessory(b,*p.block,p.dimensions):draft(b,*p.block);
+}
+
 nlohmann::json portable_pattern(const Pattern& p,const Body& body) {
     // The baked outfit never needs a second drawing. Only the portable
     // document carries reference measurements, without the source avatar.
     auto doc=pattern_json(p);
-    if (p.block) doc["reference"]=pattern_json(draft(body,*p.block));
+    if (p.block) doc["reference"]=pattern_json(reference(p,body));
     return doc;
 }
 
@@ -71,10 +75,33 @@ Pattern fit_pattern(const nlohmann::json& doc,const Body& body,bool grade) {
     resize(p,body.height);
     if (!grade || !p.block || !doc.contains("reference")) return p;
     auto base=read_pattern(doc.at("reference"));
-    auto target=draft(body,*p.block);
-    if (base.block!=p.block || base.panels.size()!=target.panels.size())
-        throw std::runtime_error("Incompatible reference contours. Use Shift + Open for height scaling.");
+    auto target=reference(p,body);
+    if (base.block!=p.block) throw std::runtime_error("Incompatible reference block.");
     resize(base,body.height);
+    const bool same_layout=std::ranges::equal(base.panels,target.panels,[](const Panel& a,const Panel& b) {
+        return a.guides.size()==b.guides.size() && a.rings.front().size()==b.rings.front().size();
+    });
+    if (!same_layout) {
+        // A newer draft can have more gores or sections. Only regenerate
+        // unedited contours. Never discard a manual cut, seam or placement.
+        auto compare=base;
+        compare.footwear=target.footwear=p.footwear;
+        compare.spacing=target.spacing=p.spacing;
+        if (p.panels.size()==base.panels.size() && base.panels.size()==target.panels.size()) {
+            for (Id i=0;i<p.panels.size();++i) {
+                auto& from=compare.panels[i];
+                auto& to=target.panels[i];
+                const auto& edited=p.panels[i];
+                if (edited.name!=from.name || from.name!=to.name) continue;
+                if (edited.thread!=from.thread) to.thread=from.thread=edited.thread;
+                to.fabric=from.fabric=edited.fabric;
+            }
+        }
+        if (pattern_json(compare)!=pattern_json(p))
+            throw std::runtime_error("The reference cut changed. Use Shift + Open to preserve manual edits.");
+        validate(target);
+        return target;
+    }
     if (pattern_json(base)==pattern_json(target)) return p;
     const bool manual=!std::ranges::equal(p.pins,base.pins,[](const Pin& a,const Pin& b) {
         return a.panel==b.panel && a.local==b.local && a.target==b.target;
@@ -89,5 +116,14 @@ Pattern fit_pattern(const nlohmann::json& doc,const Body& body,bool grade) {
     if (!manual) p.pins=std::move(target.pins);
     validate(p);
     return p;
+}
+
+Pattern resize_accessory(const Pattern& p,const Body& b,const Dimensions& d) {
+    if (!p.block || measures(*p.block).empty()) throw std::runtime_error("Choose a measured accessory.");
+    auto next=p;
+    next.dimensions=d;
+    auto doc=pattern_json(next);
+    doc["reference"]=pattern_json(reference(p,b));
+    return fit_pattern(doc,b);
 }
 } // namespace nane::tailoring

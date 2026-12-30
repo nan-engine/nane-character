@@ -1,4 +1,5 @@
 #include "imported_character.hpp"
+#include "binary_store.hpp"
 
 #include <nlohmann/json.hpp>
 #include <glm/common.hpp>
@@ -40,6 +41,17 @@ bool ImportedCharacter::load(const std::filesystem::path& path, std::string& err
         }
     }
     const auto relative = absolute.lexically_relative(root);
+    // Only a real project root can resolve a runtime model. Studio's own
+    // extracted sources live on a separate, private filesystem root.
+    if (root.filename() == "assets") {
+        try {
+            asset_mount = binary_view(root);
+            if (asset_mount) publish_assets(root, asset_mount);
+        } catch (const std::exception& e) {
+            error = "Cannot mount " + utf8(root) + ": " + e.what();
+            return false;
+        }
+    }
     std::vector<std::uint8_t> morphs;
     auto loaded = load_model_with_morphs(root, relative, {}, morphs);
     if (!loaded) {

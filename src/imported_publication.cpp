@@ -1,6 +1,9 @@
 #include "imported_publication.hpp"
 
 #include "imported_character.hpp"
+#include "binary_store.hpp"
+#include "dev_character_store.hpp"
+#include "scene_uuid.hpp"
 #include "hair_bake.hpp"
 #include "studio_asset_publication.hpp"
 #include "tailoring_export.hpp"
@@ -233,6 +236,16 @@ Json runtime_metadata(const Path& stage, const Path& model, std::vector<Path>& e
     doc.erase("studio_tailoring");
     doc.erase("studio_transfer");
     doc.erase("studio_groom");
+    // In Dev the runtime package owns its own directory. References are
+    // already local, so there is no reason to mirror the authoring layout.
+    if (folder.empty()) {
+        doc.erase("gnm_body");
+        doc.erase("gnm_portrait");
+        doc.erase("gnm_source");
+        if (doc.contains("animations"))
+            for (auto& clip : doc.at("animations")) clip.erase("tailor_take");
+        return doc;
+    }
     auto rebase = [&](Json& ref) { ref = generic(folder/relative(ref.get<std::string>())); };
     for (auto* key : {"mesh","skeleton","morphs"})
         if (doc.contains(key)) rebase(doc.at(key));
@@ -340,7 +353,9 @@ Json wardrobe_transfer_request(const Path& assets,const Path& document,const Pat
         const auto frozen=[&](const Path& live,const Path& candidate) {
             if (candidate!=live || active_revision(live)==live) return candidate;
             const auto profile=live.parent_path()/(live.stem().stem().wstring()+L".studio.json");
-            const auto original=read_json(profile).value("original_model","");
+            const auto data=read_json(profile);
+            const auto original=data.value("original_model","");
+            if (original.empty() && data.value("publication",Json::object()).contains("store_revision")) return live;
             if (original.empty()) throw std::runtime_error("Missing original bind. Choose a reference revision.");
             return resolve(generic(live.parent_path()/relative(original)));
         };
@@ -375,9 +390,10 @@ Json imported_publication_state(const Path& assets,const Path& document,const Js
         const auto active=active_revision(document);
         state["target"]=generic(document);
         state["revision"]=profile.value("active","");
+        const auto revision=profile.value("active","");
+        const auto expected=revision.empty()?document:document.parent_path()/relative(revision);
         state["status"]=!state.contains("stamp")?"untracked":
-            state.at("stamp")==model_stamp(document) && active==document.parent_path()/relative(profile.at("active").get<std::string>())
-                ?"current":"changed";
+            state.at("stamp")==model_stamp(document) && active==expected ?"current":"changed";
         const auto meta=read_json(active);
         if (meta.contains("studio_transfer")) {
             state["link"]=meta.at("studio_transfer");
@@ -410,7 +426,7 @@ void snapshot_gnm_base(const Path& model, const Path& to,std::size_t materials,b
 }
 
 void publish_imported_model(const Path& assets, const Path& document,
-                            const Json& previous, Json& next) {
+                            const Json& previous, Json& next, DevCharacters* dev) {
     const auto base = document.parent_path();
     const auto key = document.stem().stem();
     const auto versions = Path("_studio_versions")/key;
@@ -418,6 +434,9 @@ void publish_imported_model(const Path& assets, const Path& document,
     const auto doc = document.lexically_relative(assets);
     StudioAssetPublication publication;
     std::string error;
+    const auto seen=previous.value("publication",Json::object());
+    if (dev_asset_path(document))
+        throw std::runtime_error("Loose Dev V2 publication is disabled. Use new_character or migrate_character_sources.py.");
     if (!contained(assets,document) || !publication.begin(assets,doc,error))
         throw std::runtime_error(error.empty() ? "The model is outside project assets." : error);
     const auto current = fs::exists(base/profile) ? read_json(base/profile) : Json::object();
@@ -425,11 +444,60 @@ void publish_imported_model(const Path& assets, const Path& document,
         current.value("original_model","") != previous.value("original_model",""))
         throw std::runtime_error("The active revision changed. Reopen the character.");
     const auto stage = publication.staging_root()/doc.parent_path();
-    const auto seen=previous.value("publication",Json::object());
     if (current.value("publication",Json::object())!=seen ||
         (seen.contains("stamp") && model_stamp(document)!=seen.at("stamp")))
         throw std::runtime_error("The published model changed outside Studio. Check the target before saving.");
+    if (dev && dev->workspace) {
+        // The base model is immutable in the archive. Empty active/history
+        // entries refer to that base. Keep older frozen originals intact.
+        const auto active=next.value("active","");
+        const auto target=active.empty()?document:base/relative(active);
+        if (target!=document && (!contained(base/versions,target) || !contained(assets,target)))
+            throw std::runtime_error("Invalid Studio revision.");
+        const auto editable=read_json(target);
+        auto model=target;
+        if (editable.value("studio_gnm",false)) {
+            model=target.parent_path()/"game.naneasset.json";
+            const auto game=read_json(model);
+            if (game.contains("morphs") || game.at("mesh")!=editable.at("mesh") ||
+                game.at("geometry")!=editable.at("geometry") || game.at("materials")!=editable.at("materials") ||
+                !fs::is_regular_file(target.parent_path()/"portrait/head.naneasset.json"))
+                throw std::runtime_error("Missing portrait or incompatible GNM game rig.");
+        }
+        StudioAssetPublication runtime;
+        if (!runtime.begin(dev->project/"assets",doc,error) || !runtime.binary())
+            throw std::runtime_error("Cannot stage a typed Dev V2 character: "+error);
+        const auto scratch=publication.staging_root()/"bake";
+        snapshot(model,scratch);
+        std::vector<Path> ignored;
+        auto metadata=runtime_metadata(scratch,model.filename(),ignored);
+        write_json(scratch/document.filename(),metadata);
+        const auto output=runtime.staging_root()/doc;
+        snapshot(scratch/document.filename(),output.parent_path());
+        validate(output);
+        const BinaryPackageUpdate update{content_name(doc),seen.value("store_revision",""),
+                                         format_scene_uuid(generate_scene_uuid())};
+        next["publication"]={{"at_utc",published_time()},{"stamp",model_stamp(document)},
+                             {"store_revision",update.revision},{"archive_version",1}};
+        const bool existed=fs::exists(base/profile);
+        try {
+            write_json(base/profile,next);
+            dev->save(document,&update,runtime.staging_root());
+        } catch (...) {
+            if (existed) write_json(base/profile,current);
+            else fs::remove(base/profile);
+            throw;
+        }
+        return;
+    }
     std::vector<Path> entries;
+    const auto commit=[&](const Path& model) {
+        next["publication"]={{"at_utc",published_time()},{"stamp",model_stamp(model)}};
+        write_json(stage/profile,next);
+        entries.push_back(profile);
+        for (auto& entry : entries) entry = doc.parent_path()/entry;
+        if (!publication.commit(entries,error)) throw std::runtime_error(error);
+    };
     auto original = previous.value("original_model","");
     if (original.empty()) {
         // Older Studio profiles used an empty gnm_source for the live document.
@@ -439,6 +507,8 @@ void publish_imported_model(const Path& assets, const Path& document,
             destination = versions/("original_"+std::to_string(i));
         original = generic(destination/document.filename());
         snapshot(document,stage/destination);
+        const auto pose=Path(key.wstring()+L".nanepose.json");
+        if (fs::is_regular_file(fs::symlink_status(base/pose))) fs::copy_file(base/pose,stage/destination/pose);
         validate(stage/relative(original));
         entries.push_back(destination);
     }
@@ -451,12 +521,14 @@ void publish_imported_model(const Path& assets, const Path& document,
     for (const auto& name : {active,backup})
         if (!contained(base/versions,base/name) || !contained(assets,base/name))
             throw std::runtime_error("Invalid character revision.");
+    auto model = stage/document.filename();
     if (active == backup) {
         // Original data files were never overwritten. Restore the exact document.
         const auto src = fs::exists(stage/backup) ? stage/backup : base/backup;
         fs::create_directories(stage);
         fs::copy_file(src,stage/document.filename());
         validate(src);
+        model=src;
     } else {
         const auto editable = read_json(base/active);
         const bool gnm = editable.value("studio_gnm",false);
@@ -484,11 +556,7 @@ void publish_imported_model(const Path& assets, const Path& document,
         write_json(stage/document.filename(),runtime_metadata(stage,runtime,entries));
         validate(stage/document.filename());
     }
-    next["publication"]={{"at_utc",published_time()},{"stamp",model_stamp(stage/document.filename())}};
-    write_json(stage/profile,next);
     entries.push_back(document.filename());
-    entries.push_back(profile);
-    for (auto& entry : entries) entry = doc.parent_path()/entry;
-    if (!publication.commit(entries,error)) throw std::runtime_error(error);
+    commit(model);
 }
 } // namespace nane

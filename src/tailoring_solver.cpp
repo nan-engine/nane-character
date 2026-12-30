@@ -271,6 +271,12 @@ void set_fabric(Fabric& f,Id preset) {
 
 static Pattern draft_block(const Body& b,Id style) {
     if (style>=styles.size()) throw std::runtime_error("Unknown pattern.");
+    if (style>=first_accessory) {
+        Dimensions values{};
+        Id i=0;
+        for (auto m:measures(style)) values[i++]=m.initial;
+        return accessory(b,style,values);
+    }
     if (style==7) return jeans(b);
     if (style==8) return jacket(b);
     Pattern p;
@@ -367,7 +373,7 @@ void resize(Pattern& p,float height) {
     for (auto& panel:p.panels) {
         panel.origin*=r;
         panel.wrap*=r;
-        panel.hoop*=r;
+        panel.fringe=std::min(.25f,panel.fringe*r);panel.hoop*=r;
         panel.binding=std::min(.1f,panel.binding*r);
         for (auto& guide:panel.guides) {
             guide.left*=r;guide.right*=r;guide.y*=r;
@@ -493,7 +499,7 @@ void Simulation::set_body(Body b) {
 Skin Simulation::recut(const Pattern& p,const Pattern& old,const Sheet& previous,const Skin& prior,bool keep_fit) {
     if (!prior.empty() && prior.size()!=previous.points.size())
         throw std::runtime_error("The old weights do not match the cut.");
-    auto next=cut(p);
+    auto next=cut(p,&body_);
     if (prior.empty() && !keep_fit) {
         initialise(p,std::move(next),false);
         return {};
@@ -515,6 +521,10 @@ Skin Simulation::recut(const Pattern& p,const Pattern& old,const Sheet& previous
         surface.faces.clear();
         for (auto tri:previous.faces) if (previous.points[tri[0]].panel==source) surface.faces.push_back(tri);
         if (surface.faces.empty()) {added[k]=true;continue;}
+        // A hand chart projects the palm and back to the same UV region.
+        // Use the 3D surface for transferred weights and keep the new trace.
+        const bool traced=p.panels[k].hand!=0;
+        if (traced) for (auto tri:surface.faces) for (auto i:tri) surface.vertices[i].p=previous.positions[i];
         local.build(surface);
         for (Id i=0;i<next.points.size();++i) {
             if (next.points[i].panel!=k) continue;
@@ -524,10 +534,10 @@ Skin Simulation::recut(const Pattern& p,const Pattern& old,const Sheet& previous
                 if (keep_fit) next.positions[i]=previous.positions[i];
                 continue;
             }
-            const auto hit=local.nearest(surface,V3(v,0));
+            const auto hit=local.nearest(surface,traced?next.positions[i]:V3(v,0));
             const auto [a,b,c]=surface.faces[hit.face];
             if (!paint.empty()) paint[i]=interpolate_skin(prior,surface.faces[hit.face],hit.bary);
-            if (!keep_fit) continue;
+            if (traced || !keep_fit) continue;
             const auto x=previous.positions[a],y=previous.positions[b],z=previous.positions[c];
             const auto base=x*hit.bary.x+y*hit.bary.y+z*hit.bary.z;
             auto at=base;
@@ -557,13 +567,16 @@ Skin Simulation::recut(const Pattern& p,const Pattern& old,const Sheet& previous
 }
 
 void Simulation::reset(const Pattern& p,const Garment* resume) {
-    auto sheet=resume ? resume->sheet:cut(p);
+    auto sheet=resume ? resume->sheet:cut(p,&body_);
     if (resume) {
         const float factor=body_.height/resume->pattern.height;
         for (auto& x:sheet.positions) x*=factor;
         for (auto& v:sheet.points) v.local*=factor;
     }
     initialise(p,std::move(sheet),resume!=nullptr);
+}
+namespace {
+void check_folds(const Sheet&,const ClothShell&,FitReport&);
 }
 void Simulation::initialise(const Pattern& p,Sheet sheet,bool resume) {
     if (body_.faces.empty()) throw std::runtime_error("Fit a character before draping.");
@@ -595,6 +608,47 @@ void Simulation::initialise(const Pattern& p,Sheet sheet,bool resume) {
     rest_normals_.clear();
     next_.resize(n);
     cells_.resize(2*n+1);
+    if (p.formed) {
+        const auto& points=sheet_.points;
+        // The last is the rest surface. A planar XPBD metric would flatten
+        // the sole and pull opposite sides of a finger through one another.
+        if (!resume) {
+            // The smoothing pass may move tangentially across a knuckle.
+            // Restore clearance at the closest point of the original hand.
+            for (Id i=0;i<n;++i) if (p.panels[points[i].panel].hand) {
+                auto& x=sheet_.positions[i];
+                const auto hit=collider_.nearest(body_,x);
+                const float room=glm::dot(x-hit.p,hit.n);
+                if (room<.00038f) x+=hit.n*(.00038f-room);
+            }
+            close_seams();
+        }
+        for (auto t:sheet_.faces) for (Id j=0;j<3;++j) {
+            const Id a=t[j],b=t[(j+1)%3];
+            const float length=glm::length(sheet_.positions[a]-sheet_.positions[b]);
+            if (length>1.e-6f) links_.push_back({a,b,length,0,0});
+        }
+        pins(p);
+        const bool fresh=!resume || sheet_.gauge.empty();
+        previous_=sheet_.positions;
+        shell_.build(p,sheet_);
+        shell_.reset_fill(sheet_);
+        shell_.update(sheet_);
+        // Thin only the compressed material where the outside overlaps
+        // (finger webs, turned edges). Never move the underlying last.
+        if (fresh) for (int pass=0;pass<6;++pass) {
+            FitReport report;
+            check_folds(sheet_,shell_,report);
+            if (!report.shell_crossings) break;
+            for (Id i:report.folds) {
+                auto& gauge=sheet_.gauge[points[i].weld];
+                gauge=std::max(.00005f,.65f*gauge);
+            }
+            for (Id i=0;i<n;++i) sheet_.gauge[i]=sheet_.gauge[points[i].weld];
+            shell_.update(sheet_);
+        }
+        return;
+    }
     std::map<std::pair<Id,Id>,Triangle> opposites;
     const auto& points=sheet_.points;
     // Transport the grain of close-fitting panels separately from their
@@ -631,7 +685,20 @@ void Simulation::initialise(const Pattern& p,Sheet sheet,bool resume) {
         const auto& f=panel.fabric;
         const auto ab=points[t[1]].local-points[t[0]].local,ac=points[t[2]].local-points[t[0]].local;
         const auto allowance=V2(1+f.ease,1+f.length_ease);
-        const auto u0=ab*allowance,v0=ac*allowance;
+        auto u0=ab*allowance,v0=ac*allowance;
+        // A steam-set fold has different intrinsic lengths than its flat
+        // outline. Unroll this triangle in its own plane for strain tracking.
+        const bool pressed=panel.pressed && !panel.guides.empty();
+        if (pressed) {
+            const auto e=guides[t[1]]-guides[t[0]],d=guides[t[2]]-guides[t[0]];
+            if (sq(e)>1.e-14f && sq(glm::cross(e,d))>1.e-24f) {
+                const auto axis=glm::normalize(e);
+                const auto along=glm::normalize(ab);
+                const float side=glm::sign(ab.x*ac.y-ab.y*ac.x);
+                u0=along*glm::length(e)*allowance;
+                v0=(along*glm::dot(d,axis)+V2(-along.y,along.x)*side*glm::length(glm::cross(axis,d)))*allowance;
+            }
+        }
         const auto det=u0.x*v0.y-u0.y*v0.x;
         if (std::abs(det)<1.e-14f) throw std::runtime_error("Degenerate fabric triangle.");
         rest_frames_.push_back({V2(v0.y,-u0.y)/det,V2(-v0.x,u0.x)/det,std::abs(det)});
@@ -653,7 +720,10 @@ void Simulation::initialise(const Pattern& p,Sheet sheet,bool resume) {
                 const float across=yarn.x*yarn.x/glm::dot(yarn,yarn);
                 const float stretch=glm::mix(f.stretch,f.weft<0?f.stretch:f.weft,across);
                 const float compliance=.002f+stretch*stretch*1.7f;
-                links_.push_back({u,v,glm::length(yarn),compliance,0,
+                float rest=glm::length(yarn);
+                if (pressed && sq(guides[u]-guides[v])>1.e-14f)
+                    rest*=glm::length(guides[u]-guides[v])/glm::length(points[u].local-points[v].local);
+                links_.push_back({u,v,rest,compliance,0,
                     unit(guides[u]-guides[v],V3(0)),.74f*std::sqrt(compliance)});
             }
             if (first) continue;
@@ -676,8 +746,17 @@ void Simulation::initialise(const Pattern& p,Sheet sheet,bool resume) {
                 return V2{glm::dot(axis,d),std::abs(axis.x*d.y-axis.y*d.x)};
             };
             const auto chord=leg(u,v,w,f)-leg(a,b,c,other)*V2(1,-1);
-            folds_.push_back({u,v,c,w,std::sqrt(strength(f)*strength(other)),glm::length(chord),
-                              .0275f*(f.recovery+other.recovery),.5f*(f.crease+other.crease)});
+            Hinge hinge{u,v,c,w,std::sqrt(strength(f)*strength(other)),glm::length(chord),
+                        .0275f*(f.recovery+other.recovery),.5f*(f.crease+other.crease)};
+            const auto& neighbor=p.panels[points[c].panel];
+            if (pressed && neighbor.pressed && !neighbor.guides.empty()) {
+                const auto axis=unit(guides[v]-guides[u],V3(0));
+                const auto normal=[&](Id k){return unit(glm::cross(axis,guides[k]-guides[u]),V3(0));};
+                const auto a0=normal(c),a1=normal(w);
+                hinge.memory=glm::dot(axis,glm::cross(a1,a0));
+                hinge.length=glm::length(guides[c]-guides[w]);
+            }
+            folds_.push_back(hinge);
         }
     }
     std::array<V2,max_panels> range{};
@@ -1126,6 +1205,17 @@ void Simulation::straighten() {
 void Simulation::step(const Pattern& p) {
     constexpr float dt=1.f/180.f;
     auto& pos=sheet_.positions;
+    if (p.formed) {
+        if (!drag_.empty() || !fixed_.empty()) {
+            for (const auto& h:drag_) pos[h.id]=glm::mix(pos[h.id],h.target,h.weight);
+            for (const auto& h:fixed_) pos[h.id]=h.target;
+            close_seams();
+            measure_strain();
+            shell_.update(sheet_);
+        }
+        ++steps_;
+        return;
+    }
     if (self_contact) buckle();
     if (separated_) for (Id i=0;i<pos.size();++i)
         previous_depth_[i]={sheet_.gauge[i],sheet_.loft.empty()?0.f:sheet_.loft[i]};
@@ -1754,7 +1844,7 @@ Garment Simulation::bake(const Pattern& p) const {
     }
     std::vector<Id> degree(n);
     for (auto t:g.sheet.faces) for (Id v:t) degree[root(v)]+=2;
-    const bool limbs=std::ranges::any_of(p.panels,[](const Panel& panel){return panel.arm || panel.leg;});
+    const bool limbs=!p.formed && std::ranges::any_of(p.panels,[](const Panel& panel){return panel.arm || panel.leg;});
     for (Id pass=0;pass<(limbs?15U:3U);++pass) {
         for (Id i=0;i<n;++i) for (Id k=0;k<body_.bones;++k) scratch[i][k]=weights[i][k]*.55f;
         for (auto t:g.sheet.faces) for (Id j=0;j<3;++j) {
@@ -1764,9 +1854,34 @@ Garment Simulation::bake(const Pattern& p) const {
         }
         weights.swap(scratch);
     }
+    std::vector<int> sole_side(n);
+    for (const auto& point:g.sheet.points) {
+        const auto& panel=p.panels[point.panel];
+        if (panel.sole) sole_side[point.weld]=panel.leg;
+    }
     for (Id i=0;i<n;++i) {
         if (root(i)!=i) {g.skin[i]=g.skin[root(i)];continue;}
         auto& sk=g.skin[i];
+        const auto& piece=p.panels[g.sheet.points[i].panel];
+        const int foot=sole_side[i]?sole_side[i]:(p.formed?piece.leg:0);
+        if (foot) {
+            // Keep the last and its entire seam on the same foot. Blend
+            // into the shin only above the ankle, across the shaft.
+            const Id bone=(body_.soma?24:25)+(body_.left_sign*foot>0?0:4);
+            const auto ankle=body_.joint(bone);
+            const auto local=(g.sheet.positions[i]-ankle)/body_.height;
+            const float radius=std::hypot(local.x,local.z);
+            const float flex=std::atan2(local.y,std::max(radius,.01f));
+            const float shin=sole_side[i]?0.f:std::clamp((flex+.125f)/1.34f,0.f,1.f);
+            sk.joints={std::uint16_t(bone),std::uint16_t(bone-1),0,0};
+            sk.weights={1-shin,shin,0,0};
+            continue;
+        }
+        if (p.formed && p.slot==4) {
+            sk.joints={6,0,0,0};
+            sk.weights={1,0,0,0};
+            continue;
+        }
         auto& w=weights[i];
         float sum=0;
         for (Id k=0;k<4;++k) {

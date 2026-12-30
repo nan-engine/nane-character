@@ -400,7 +400,8 @@ void fit(Simulation& sim,const Collider& collider,Id style) {
     const auto before=sim.sheet().positions;
     for (int i=0;i<100;++i) sim.step(p);
     auto g=sim.bake(p);
-    require(before!=g.sheet.positions,"Gravity");
+    if (p.formed) require(before==g.sheet.positions,"Form changed under gravity");
+    else require(before!=g.sheet.positions,"Gravity");
     const auto m=mesh(g,body.height);
     require(m.indices.size()>3*g.sheet.faces.size(),"Hems");
     require(m.skin_vertices.size()==m.vertices.size(),"Skin");
@@ -420,12 +421,129 @@ void fit(Simulation& sim,const Collider& collider,Id style) {
     for (auto& v:m.vertices) {
         float dot=0;
         for (Id k=0;k<3;++k) dot+=v.normal[k]*v.tangent[k];
-        require(std::abs(dot)<.001f && v.texcoord[0]>=0 && v.texcoord[0]<=1 &&
-            v.texcoord[1]>=0 && v.texcoord[1]<=1,"Invalid baked vertex");
+        if (!(std::abs(dot)<.001f && v.texcoord[0]>=0 && v.texcoord[0]<=1 &&
+            v.texcoord[1]>=0 && v.texcoord[1]<=1)) {
+            std::cerr<<"Tangent error "<<dot<<" UV "<<v.texcoord[0]<<", "<<v.texcoord[1]<<std::endl;
+            require(false,"Invalid baked vertex");
+        }
     }
     std::cout<<styles[style]<<" points "<<g.skin.size()<<" y "<<low<<" .. "<<high<<" inside "<<inside
         <<" speed "<<sim.speed()<<" max strain "<<*std::ranges::max_element(sim.strain())<<std::endl;
-    require(high>body.hips && low>=0 && inside==0,"Garment lost body contact");
+    if (style>=first_accessory) {
+        const auto check=sim.inspect();
+        std::cout<<"  Bind body "<<check.shell_body_faces<<" inner "<<check.crossings<<" self "<<check.shell_crossings<<std::endl;
+        require(!inside && !check.shell_body_faces && !check.shell_crossings,"Accessory intersects in bind");
+        const auto bounds=measures(style);
+        auto d=p.dimensions;
+        d[0]=bounds[0].high+1;
+        invalid([&]{(void)resize_accessory(p,body,d);});
+        d[0]=bounds[0].low;
+        auto custom=p;
+        custom.panels.front().fabric.color={.42f,.34f,.11f};
+        auto adjusted=resize_accessory(custom,body,d);
+        require(adjusted.panels.front().fabric.color==custom.panels.front().fabric.color &&
+            adjusted.dimensions==d,"Lost material or custom size");
+        require(!cut(adjusted,&body).faces.empty(),"No resized geometry");
+        if (p.slot==6) {
+            ClothShell outer;
+            outer.build(p,g.sheet);
+            const auto tassels=garment_details(p,g.sheet,outer,g.skin);
+            require(!tassels.faces.empty() && m.indices.size()==(outer.faces.size()+tassels.faces.size())*3,
+                    "Lost the fringe on bake");
+            for (auto& v:tassels.vertices) {
+                require(v.source<g.skin.size() && v.surface==TrimSurface::fringe &&
+                    p.panels[g.sheet.points[v.source].panel].fringe>0,"Invalid fringe attachment");
+                require(glm::length(v.p-outer.positions[v.source])<.09f,"Fringe detached from the hem");
+            }
+            auto plain=p;
+            for (auto& piece:plain.panels) piece.fringe=0;
+            require(!has_details(plain) && garment_details(plain,g.sheet,outer,g.skin).faces.empty(),
+                    "Fringe is still present after trimming");
+            auto doc=pattern_json(p);
+            doc["panels"].back()["fringe"]=-1;
+            invalid([&]{(void)read_pattern(doc);});
+        }
+        if (p.slot==3) {
+            ClothShell outer;
+            outer.build(p,g.sheet);
+            const auto details=garment_details(p,g.sheet,outer,g.skin);
+            require(!details.faces.empty() && m.indices.size()==(outer.faces.size()+details.faces.size())*3,
+                    "Missing shoe geometry in bake");
+            bool lugs=false,laces=false,hardware=false;
+            for (const auto& v:details.vertices) {
+                require(v.source<g.skin.size() && std::abs(glm::length(v.n)-1)<.001f,"Invalid attachment");
+                const auto& sk=v.skin;
+                float sum=0;
+                const auto& side=p.panels[g.sheet.points[v.source].panel];
+                for (Id k=0;k<4;++k) sum+=sk.weights[k];
+                require(std::abs(sum-1)<.0001f && std::abs(glm::dot(v.n,v.t))<.001f,"Invalid detail frame or skin");
+                if (v.surface==TrimSurface::rubber) {
+                    require(influence(sk,side.leg*body.left_sign>0?25:29)==1.f,"Detached lug");
+                    if (v.p.y<low-.002f) lugs=true;
+                }
+                if (v.surface==TrimSurface::cord) laces=true;
+                if (v.surface==TrimSurface::brass) hardware=true;
+            }
+            require(lugs && laces && hardware,"Missing lacing, hardware or relief");
+            if (p.footwear.tie && p.footwear.cuff>20) {
+                // The normal layer report tests the shell. Check the actual
+                // knot, eyelets and collar as well, including the lining.
+                Simulation over;
+                over.set_body(body);
+                const auto trousers=jeans(body);
+                over.layers({g},trousers.slot);
+                over.reset(trousers);
+                for (int j=0;j<72;++j) over.step(trousers);
+                const auto& surface=over.shell();
+                Body cloth;
+                cloth.faces=surface.faces;
+                for (Id j=0;j<surface.positions.size();++j)
+                    cloth.vertices.push_back({surface.positions[j],surface.normals[j],{}});
+                Collider collision;
+                collision.build(cloth);
+                for (const auto& t:details.faces)
+                    require(!collision.intersects(cloth,{details.vertices[t[0]].p,details.vertices[t[1]].p,
+                        details.vertices[t[2]].p}),"Boot trim crosses the fitted trouser leg");
+            }
+            auto alt=p;
+            alt.footwear.compact=true;
+            require(garment_details(alt,g.sheet,outer,g.skin).faces.size()<details.faces.size(),"No detail reduction");
+            auto recut=p;
+            for (auto& panel:recut.panels) if (panel.sole) panel.guides[2].y+=.0003f;
+            const auto sliced=garment_details(recut,g.sheet,outer,g.skin);
+            require(std::ranges::any_of(sliced.vertices,[](const auto& v){return v.surface==TrimSurface::rubber;}),
+                    "Tread lost when the contact guide runs between grid points");
+            alt.footwear.tread=alt.footwear.lacing=0;
+            alt.footwear.cuff=alt.footwear.welt=0;
+            require(garment_details(alt,g.sheet,outer,g.skin).faces.empty(),"Smooth slip-on has attachments");
+            alt.footwear={};alt.footwear.lacing=2;alt.footwear.tread=2;alt.footwear.pairs=3;
+            alt.footwear.tie=false;alt.footwear.rows=7;alt.footwear.depth=9;
+            require(garment_details(alt,g.sheet,outer,g.skin).faces.size()<details.faces.size(),"Settings ignored");
+            require(resize_accessory(alt,body,d).footwear==alt.footwear,"Resizing lost attachments");
+            auto doc=pattern_json(alt);
+            doc["footwear"]["pairs"]=0;
+            invalid([&]{(void)read_pattern(doc);});
+            doc["footwear"]["pairs"]=4;
+            doc["footwear"]["depth"]=800;
+            invalid([&]{(void)read_pattern(doc);});
+            bool left=false,right=false;
+            for (Id i=0;i<g.skin.size();++i) {
+                const auto& panel=p.panels[g.sheet.points[i].panel];
+                if (!panel.sole) continue;
+                const bool is_left=panel.leg*body.left_sign>0;
+                require(influence(g.skin[i],is_left?25:29)==1.f,"Sole bent or attached to opposite foot");
+                if (is_left) left=true; else right=true;
+            }
+            require(left && right && std::abs(low)<.002f,"Missing or elevated sole");
+        }
+        Simulation step;
+        Pattern active;
+        step.pose(body,g,{},3,1,false,active);
+        const auto posed=step.inspect();
+        require(!posed.shell_body_faces && !posed.shell_crossings,"Accessory intersects during Step");
+        std::cout<<"  Step body "<<posed.shell_body_faces<<" self "<<posed.shell_crossings
+            <<" depth "<<posed.depth_mm<<std::endl;
+    } else require(high>body.hips && low>=0 && inside==0,"Garment lost body contact");
     sim.reset(p,&g);
     require(g.sheet.positions==sim.sheet().positions,"Reopen changed a baked drape");
     if (style==7) fit_weights(sim,g);
@@ -479,6 +597,15 @@ namespace nane::tailoring {void check_playback(const char*,const char*,int);}
 int main(int argc,char** argv) try {
     if (argc==5 && std::string_view(argv[1])=="--playback") {
         check_playback(argv[2],argv[3],std::stoi(argv[4]));
+        return 0;
+    }
+    if (argc==2 && std::string_view(argv[1])=="--accessories") {
+        Simulation sim;
+        sim.set_body(mannequin(make_default_character_package("fit","Fit")));
+        Collider c;
+        c.build(sim.body());
+        grading(sim.body());
+        for (Id i=first_accessory;i<styles.size();++i) fit(sim,c,i);
         return 0;
     }
     require(argc==1,"Expected --playback <editable> <export> <intervals per second>.");

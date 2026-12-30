@@ -1,5 +1,7 @@
 #include "character_package.hpp"
 #include "imported_character.hpp"
+#include "dev_character_store.hpp"
+#include "scene_uuid.hpp"
 #include "tailoring_export.hpp"
 #include "character_paint_projection.hpp"
 
@@ -271,6 +273,10 @@ void write_f32_le(std::ostream& os, const float value) {
     const std::filesystem::path& path,
     const std::string_view contents,
     std::string& error) {
+    if (dev_asset_path(path)) {
+        error = "Dev V2 assets are virtual. Keep sources under characters/ and use save_character or Cook & Verify.";
+        return false;
+    }
     std::error_code ec;
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);
@@ -1909,6 +1915,10 @@ std::string_view to_token(const CharacterPaintTarget target) noexcept {
     case CharacterPaintTarget::cloth_upper: return "cloth_upper";
     case CharacterPaintTarget::cloth_lower: return "cloth_lower";
     case CharacterPaintTarget::cloth_outer: return "cloth_outer";
+    case CharacterPaintTarget::cloth_footwear: return "cloth_footwear";
+    case CharacterPaintTarget::cloth_headwear: return "cloth_headwear";
+    case CharacterPaintTarget::cloth_gloves: return "cloth_gloves";
+    case CharacterPaintTarget::cloth_neckwear: return "cloth_neckwear";
     }
     return "skin";
 }
@@ -1921,6 +1931,10 @@ std::optional<CharacterPaintTarget> parse_character_paint_target(const std::stri
     if (token == "cloth_upper") return CharacterPaintTarget::cloth_upper;
     if (token == "cloth_lower") return CharacterPaintTarget::cloth_lower;
     if (token == "cloth_outer") return CharacterPaintTarget::cloth_outer;
+    if (token == "cloth_footwear") return CharacterPaintTarget::cloth_footwear;
+    if (token == "cloth_headwear") return CharacterPaintTarget::cloth_headwear;
+    if (token == "cloth_gloves") return CharacterPaintTarget::cloth_gloves;
+    if (token == "cloth_neckwear") return CharacterPaintTarget::cloth_neckwear;
     return std::nullopt;
 }
 
@@ -2397,12 +2411,18 @@ bool load_character_package_file(
         if (!doc["gnm_head"].is_string()) { error = "Expected a GNM model path."; return false; }
         const auto& file = doc["gnm_head"].get_ref<const std::string&>();
         const auto relative = std::filesystem::path(std::u8string(file.begin(), file.end()));
-        if (relative.has_root_path() || !ImportedCharacter::accepts(relative) ||
+        if (relative.has_root_path() || (!ImportedCharacter::accepts(relative) && relative.extension()!=".naneportrait") ||
             file.find('\0') != std::string::npos) {
             error = "Expected a relative .naneasset.json GNM head path.";
             return false;
         }
         pkg.gnm_head = (std::filesystem::absolute(path).parent_path() / relative).lexically_normal();
+        if (relative.extension()==".naneportrait") {
+            try {
+                pkg.portrait_source=std::make_shared<ArchivedPortrait>(pkg.gnm_head);
+                pkg.gnm_head=pkg.portrait_source->head();
+            } catch (const std::exception& e) { error=e.what(); return false; }
+        }
         pkg.gnm_knit_collar = !doc.contains("gnm_knit_collar") || doc["gnm_knit_collar"] == true;
         pkg.gnm_two_view = doc.contains("gnm_two_view") && doc["gnm_two_view"] == true;
         if (doc.contains("morph_pins")) {
@@ -2882,7 +2902,9 @@ static bool write_character_package(
     };
     if (!p.gnm_head.empty()) {
         std::error_code ec;
-        const auto relative = std::filesystem::relative(p.gnm_head, std::filesystem::absolute(final_path).parent_path(), ec);
+        const auto& head=p.portrait_source && p.portrait_source->head()==p.gnm_head ?
+            p.portrait_source->file : p.gnm_head;
+        const auto relative = std::filesystem::relative(head, std::filesystem::absolute(final_path).parent_path(), ec);
         if (ec || relative.empty()) {
             error = "Cannot resolve the head relative to " + utf8_from_path(final_path);
             return false;
@@ -6989,6 +7011,10 @@ bool write_pcm_wav_file(
     const std::uint32_t sample_rate,
     std::string& error) {
     error.clear();
+    if (dev_asset_path(path)) {
+        error = "Use Cook & Verify for Dev V2 audio. Export standalone WAV files outside assets/.";
+        return false;
+    }
     std::error_code ec;
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);
@@ -7046,7 +7072,7 @@ bool write_pcm_wav_file(
 static bool cook_character_package(
     const CharacterPackage& input_pkg,
     const std::filesystem::path& project_directory,
-    const CharacterCookOptions& options,
+    CharacterCookOptions options,
     CharacterCookReport& out_report,
     std::optional<std::reference_wrapper<CharacterPreviewGeometry>> preview,
     std::string& error,
@@ -7084,9 +7110,39 @@ static bool cook_character_package(
     // Keep one lock for this character across Save, Cook and headless export.
     StudioAssetPublication assets_publication, paired_publication;
     if (!assets_publication.begin(project_assets, model_directory, error)) return false;
+    const bool dev = assets_publication.binary();
     const bool paired = !document.empty();
     const auto prefix = paired ? std::filesystem::path("assets") : std::filesystem::path{};
-    if (paired && !paired_publication.begin(project_directory, prefix/model_directory, error)) return false;
+    const auto package_entry = model_directory/(slug+".naneasset.json");
+    if ((paired || dev) && !paired_publication.begin(project_directory, dev ? package_entry : prefix/model_directory, error)) return false;
+    BinaryPackageUpdate update;
+    if (dev) {
+        try {
+            update.entry=content_name(package_entry);
+            update.revision=format_scene_uuid(generate_scene_uuid());
+            if (paired) recover_dev_source(project_directory,project_directory/document,update.entry);
+            const auto view=AssetVfs::open(project_directory,true);
+            update.previous=binary_package_revision(*view,update.entry);
+            const auto* old=view->lookup(update.entry);
+            if (std::filesystem::exists(project_directory/"art/studio/characters"/(slug+".nanestudio")) ||
+                std::filesystem::exists(project_assets/model_directory) ||
+                (old && (!options.overwrite_existing || update.previous.empty() || old->kind!="meta" ||
+                 Json::from_msgpack(view->read_all(*old,16U<<20)).value("source_format","")!="nanechar"))) {
+                error="Another character owns "+update.entry+". Reopen its Studio source or choose an unused slug.";
+                return false;
+            }
+            // Replacing a V2 package retires every prior member. A normal Save
+            // must also rebuild the optional outputs enabled by the last Cook.
+            if (old && options.update_model_only && view->lookup("dialogues/"+slug+".nanedlg.json")) {
+                options.update_model_only=false;
+                options.generate_prefabs=view->lookup("prefabs/"+slug+"_npc.naneprefab.json")!=nullptr;
+                options.generate_localization=view->lookup("localization/"+slug+"_en.naneloc.json")!=nullptr;
+                const auto voices="audio/voices/"+slug+"/";
+                const auto first=view->index().assets.lower_bound(voices);
+                options.bake_voice_lines=first!=view->index().assets.end() && first->first.starts_with(voices);
+            }
+        } catch (const std::exception& e) { error=e.what(); return false; }
+    }
     auto& publication = paired ? paired_publication : assets_publication;
     std::error_code ec;
     if (!options.overwrite_existing && std::filesystem::exists(project_assets / model_directory, ec)) {
@@ -7094,8 +7150,11 @@ static bool cook_character_package(
         return false;
     }
     if (ec) { error = "Cannot inspect character destination: " + ec.message(); return false; }
-    const auto asset_root = paired ? publication.staging_root()/prefix : publication.staging_root();
+    const auto asset_root = dev ? assets_publication.staging_root() :
+        paired ? publication.staging_root()/prefix : publication.staging_root();
     const auto staging_dir = asset_root / model_directory;
+    std::filesystem::create_directories(staging_dir,ec);
+    if (ec) { error="Cannot create the character staging directory: "+ec.message(); return false; }
     // Save source snapshot of the .nanechar.json inside source/<slug>.nanechar.json
     const std::string source_rel = "source/" + slug + ".nanechar.json";
     if (options.update_model_only && std::filesystem::exists(project_assets/model_directory, ec) &&
@@ -7107,11 +7166,11 @@ static bool cook_character_package(
     if (ec) { error = "Cannot inspect character destination: " + ec.message(); return false; }
     if (paired && !write_character_package(publication.staging_root()/document, pkg,
                                             project_directory/document, error)) return false;
-    if (!write_character_package((staging_dir / source_rel).make_preferred(), pkg,
+    if (!dev && !write_character_package((staging_dir / source_rel).make_preferred(), pkg,
                                   project_assets / model_directory / source_rel, error, preview.has_value())) {
         return false;
     }
-    ++report.cooked_file_count;
+    if (!dev) ++report.cooked_file_count;
 
     // 1. Build the selected skeleton, mesh and material maps.
     CharacterMeshBuildResult mesh = build_character_body(pkg);
@@ -7508,6 +7567,7 @@ static bool cook_character_package(
         model_json["generate_lods"] = false;
     }
     model_json.update(groom_runtime);
+    if (dev) model_json.erase("source");
     if (!write_text_file_atomic(
             (staging_dir / asset_json_rel).make_preferred(), model_json.dump(2) + "\n", error)) {
         return false;
@@ -7705,6 +7765,15 @@ static bool cook_character_package(
     if (options.verify_before_publish &&
         !verify_cooked_character_outputs(asset_root.parent_path(), report, error)) return false;
 
+    if (dev) {
+        try {
+            if (paired) publish_dev_source(project_directory,project_directory/document,
+                                           publication.staging_root()/document,update,asset_root);
+            else if (!publish_binary_package(project_directory,asset_root,update,error)) return false;
+            out_report = std::move(report);
+            return true;
+        } catch (const std::exception& e) { error=e.what(); return false; }
+    }
     std::vector<std::filesystem::path> entries;
     if (options.update_model_only) {
         // Save must not remove additional files created alongside the model.
@@ -7750,6 +7819,10 @@ static bool cook_character_package(
 bool save_character_to_project(const std::filesystem::path& document, const CharacterPackage& package,
     const std::filesystem::path& project_directory, const CharacterCookOptions& options,
     CharacterCookReport& report, std::string& error) {
+    if (dev_asset_path(document)) {
+        error="Dev V2 assets are virtual. Save the editable .nanechar.json under project/characters/ instead.";
+        return false;
+    }
     const auto relative = std::filesystem::absolute(document).lexically_normal().lexically_relative(
         std::filesystem::absolute(project_directory).lexically_normal());
     if (StudioAssetPublication::valid_relative_path(relative) && *relative.begin() != "assets")

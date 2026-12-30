@@ -249,6 +249,81 @@ def full_skirt(exe,root,model):
     print("Full skirt, seat and squat OK", flush=True)
 
 
+def winter_layers(exe, root, model):
+    garments = [("Winter boots", 0), ("Jeans", 66), ("Gloves", 0), ("Knit beanie", 0),
+                ("Hooded jacket", 68), ("Scarf", 105), ("Trapper hat", 0), ("Hooded jacket", 94)]
+    steps = []
+    for style, count in garments:
+        steps.extend([tailor("open", style=style, steps=count, check=True), tailor("bake")])
+    replies = run(exe, root, model, *steps, ("save_character", {}))
+    for (style, _), state in zip(garments, replies[::2]):
+        assert state["inside"] == state["shell_body_crossings"] == 0, style
+        assert state["shell_support_crossings"] == state["shell_crossings"] == 0, style
+    assert replies[-2]["garments"] == 6 and replies[-1]["saved"]
+    print("Both winter hats fit under a hood with boots, jeans, gloves and scarf")
+
+
+def accessories(exe, root, model, game, gnm):
+    pieces = [("Winter boots", "footwear", {"sole": 24, "shaft": 110}),
+              ("Trapper hat", "headwear", {"flap": 92}),
+              ("Gloves", "gloves", {"cuff": 72}),
+              ("Scarf", "neckwear", {"drop": 332})]
+    # Change both meshes through the editor, then resize, pose, bake and reopen.
+    options = dict(lacing=2, pairs=6, cord=3.8, tie=False, spread=36, lace=[.6,.42,.24],
+                   tread=2, rows=12, gap=4, depth=7, bevel=1.2, compact=True)
+    commands = []
+    for style, _, dimensions in pieces:
+        commands += [tailor("open", style=style),
+                     tailor("measure", dimensions=dimensions, check=True, steps=80 if style=="Scarf" else 0),
+                     tailor("pose", pose="Step", drape=False, check=True),
+                     tailor("fit"), tailor("bake")]
+    commands.insert(1, tailor("footwear", footwear=options))
+    result = run(exe, root, model, *commands, ("save_character", {}))
+    assert result[-1]["saved"]
+    default = result.pop(0)
+    assert 0 < result[0]["detail_triangles"] < default["detail_triangles"]
+    assert result[0]["footwear"] == result[1]["footwear"] == result[2]["footwear"]
+    assert result[1]["footwear"]["pairs"] == 6 and result[1]["footwear"]["compact"]
+    meta = json.loads(game.read_bytes())
+    sections = [s["name"] for s in meta["submeshes"]]
+    shoe = meta["submeshes"][sections.index("cloth_footwear")]
+    assert shoe["index_count"] == 3*(result[1]["shell_triangles"]+result[1]["detail_triangles"])
+    for i, (style, slot, dims) in enumerate(pieces):
+        fit, step = result[5*i+1:5*i+3]
+        print(style, fit["points"], "inside / shell contacts / folds / depth (bind, step)",
+              [(x["inside"], x["shell_body_crossings"], x["shell_crossings"], round(x["depth_mm"], 2)) for x in [fit,step]])
+        for state in (fit,step):
+            assert state["inside"] == state["shell_body_crossings"] == state["shell_crossings"] == 0, style
+        assert sections.count("cloth_"+slot)==1 and result[5*i+4]["garments"]==i+1
+        if "detail_triangles" in fit:
+            part = meta["submeshes"][sections.index("cloth_"+slot)]
+            assert fit["detail_triangles"] > 0
+            assert part["index_count"] == 3*(fit["shell_triangles"]+fit["detail_triangles"]), slot
+        assert dims.items() <= fit["pattern"]["dimensions"].items()
+    calls = []
+    for i in range(4):
+        calls += [tailor("open", slot=i+3), tailor("cancel")]
+    reopened = run(exe, root, model, *calls)
+    for i in range(4):
+        assert reopened[2*i]["pattern"] == result[5*i+1]["pattern"]
+    if gnm:
+        from groom_workflow import session
+        import time
+        with session(exe,root,model) as rpc:
+            rpc("edit_gnm_body", params={"face_seed": 71})
+            for _ in range(1800):
+                s = rpc("animation_state")
+                if not s["busy"]:
+                    break
+                time.sleep(.05)
+            assert not s["busy"] and not s["error"] and s["gnm_body"]["face_seed"] == 71, s
+            assert rpc("save_character")["saved"]
+        after = json.loads(game.read_bytes())
+        assert [s["name"] for s in after["submeshes"]] == sections
+        assert after["submeshes"][sections.index("cloth_footwear")]["index_count"] == shoe["index_count"]
+    print("GNM" if gnm else "Template", "accessories saved together and reopened")
+
+
 def main(exe):
     with tempfile.TemporaryDirectory(prefix="nane-tailoring-test-") as folder:
         root = Path(folder)
@@ -256,11 +331,18 @@ def main(exe):
         model = root/"characters/warden_kane.nanechar.json"
         model.parent.mkdir()
         shutil.copyfile(exe.parent/"character_studio/examples/characters"/model.name,model)
-        check(exe,root,model,assets/"warden_kane/warden_kane.naneasset.json",False)
-        full_skirt(exe,root,model)
-        poses(exe,root,model,False)
-        material_response(exe,root,model)
-        volume(exe,root,model,assets/"warden_kane/warden_kane.naneasset.json")
+        game=assets/"warden_kane/warden_kane.naneasset.json"
+        if "--accessories" in sys.argv:
+            accessories(exe,root,model,game,False)
+            layered = model.with_name("winter.nanechar.json")
+            shutil.copyfile(exe.parent/"character_studio/examples/characters"/model.name,layered)
+            winter_layers(exe,root,layered)
+        else:
+            check(exe,root,model,game,False)
+            full_skirt(exe,root,model)
+            poses(exe,root,model,False)
+            material_response(exe,root,model)
+            volume(exe,root,model,game)
         home = Path(os.environ.get("NANE_FACE_HOME") or Path.home()/".nane/CharacterStudio/face-v4")
         if not all((home/f).is_file() for f in ("gnm_body.npz","gnm_head.npz","gnm_openxr_head.npz")):
             print("GNM Body test skipped, model files unavailable")
@@ -275,6 +357,9 @@ def main(exe):
         model = folder/"fitting.naneasset.json"
         (folder/"body.naneasset.json").rename(model)
         (folder/"fitting.studio.json").write_text('{"name":"Fitting"}')
+        if "--accessories" in sys.argv:
+            accessories(exe,root,model,model,True)
+            return
         check(exe,root,model,model,True)
         full_skirt(exe,root,model)
         poses(exe,root,model,True)

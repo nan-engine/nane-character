@@ -157,7 +157,20 @@ V3 Panel::place(V2 local) const {
     const auto lo=glm::mix(a.left,b.left,f),hi=glm::mix(a.right,b.right,f);
     const float s=4*std::clamp((local.x-lo)/(hi-lo),0.f,1.f);
     const Id i=std::min(3U,Id(s));
-    const auto sample=[&](Id j){return glm::mix(a.arc[j],b.arc[j],f);};
+    // Use chord lengths rather than drawing heights on a last. The
+    // quarters have unequal flat widths, but the sewn edge must agree.
+    const auto sample=[&](Id j){
+        const auto start=a.arc[j],end=b.arc[j],d=end-start;
+        if (!curved) return glm::mix(start,end,f);
+        const auto slope=[&](V3 v) {
+            const float l=glm::length(d),r=glm::length(v);
+            if (r<1.e-7f || l<1.e-7f) return V3(0);
+            return (d*r+v*l)/(l+r);
+        };
+        const auto prev=k>1?slope(start-guides[k-2].arc[j]):d;
+        const auto next=k+1<guides.size()?slope(guides[k+1].arc[j]-end):d;
+        return start+f*(prev+f*(3.f*d-2.f*prev-next+f*(prev+next-2.f*d)));
+    };
     const auto u=sample(i),v=sample(i+1);
     const auto m0=i?.5f*(v-sample(i-1)):v-u;
     const auto m1=i<3?.5f*(sample(i+2)-u):v-u;
@@ -175,8 +188,29 @@ void validate(const Pattern& p) {
         !(p.height>=.6f && p.height<=3.f) || p.panels.empty() || p.panels.size()>max_panels ||
         p.pins.size()>512 || p.seams.size()>512) fail("Invalid garment size, panel count or mesh spacing.");
     const auto bounded=[](V3 v,float limit) { return glm::all(glm::lessThanEqual(glm::abs(v),V3(limit))); };
+    if (p.block) {
+        Id i=0;
+        for (auto m:measures(*p.block)) {
+            const float v=p.dimensions[i++];
+            if (!(v>=m.low && v<=m.high)) fail("Measurement outside the valid range.");
+        }
+    }
+    if (has_footwear(p)) {
+        const auto& f=p.footwear;
+        const auto tint=[&](V3 c){return bounded(c,1) && glm::all(glm::greaterThanEqual(c,V3(0)));};
+        if (!p.formed || f.lacing>2 || f.tread>2 || f.pairs<2 || f.pairs>12 || f.rows<5 || f.rows>18 ||
+            !(f.cord>=2 && f.cord<=6 && f.spread>=24 && f.spread<=64 && f.reach>=55 && f.reach<=100 &&
+              f.eyelet>=8 && f.eyelet<=14 && f.depth>=1 && f.depth<=12 && f.gap>=2 && f.gap<=8 &&
+              f.bevel>=0 && f.bevel<=3 && f.cuff>=0 && f.cuff<=44 && f.welt>=0 && f.welt<=7) || !tint(f.lace) || !tint(f.metal) || !tint(f.rubber))
+            fail("Invalid lacing or outsole settings.");
+    }
     Id corners=0;
     for (const auto& panel:p.panels) {
+        if (panel.forepart && ((panel.forepart!=-1 && panel.forepart!=1) || !panel.leg ||
+                               panel.guides.size()<(panel.sole?4u:5u))) fail("Invalid shoe quarter.");
+        if (panel.hand && (!p.formed || panel.hand < -1 || panel.hand>1))
+            fail("A hand tracing needs a formed pattern.");
+        if (panel.sole && !panel.leg) fail("Choose a foot for the sole.");
         const auto& f=panel.fabric;
         if (panel.name.size()>96 || panel.rings.empty() || panel.rings.size()>32 ||
             !bounded(panel.origin,5) || !(std::abs(panel.yaw)<=360 && panel.hoop>=0 && panel.hoop<=1.6f) ||
@@ -185,6 +219,7 @@ void validate(const Pattern& p) {
             fail("Invalid panel placement.");
         if (!(panel.binding>=0 && panel.binding<=.1f) || !bounded(panel.thread,1) ||
             glm::any(glm::lessThan(panel.thread,V3(0)))) fail("Invalid edge binding.");
+        if (!(panel.fringe>=0 && panel.fringe<=.25f)) fail("Invalid fringe length.");
         if (panel.guides.size()==1 || panel.guides.size()>64 || panel.leg<-1 || panel.leg>1 ||
             panel.arm<-1 || panel.arm>1 || panel.finish>=finishes.size())
             fail("Invalid panel guide count or leg.");
@@ -244,6 +279,7 @@ void validate(const Pattern& p) {
     std::set<Edge> assigned;
     for (auto s:p.seams) for (auto e:{s.a,s.b}) {
         (void)ends(p,e);
+        if (p.panels[e.panel].hand) fail("A hand tracing has no flat seam edges.");
         if (!assigned.insert(e).second) fail("An edge can only belong to one seam.");
     }
     for (auto& pin:p.pins)
@@ -331,7 +367,94 @@ void slash(Pattern& p,Edge e,V2 start,V2 tip,float opening) {
     r.insert(r.begin()+e.corner+1,{a+tangent*(d-half),tip,a+tangent*(d+half)});
 }
 
-Sheet cut(const Pattern& p) {
+// Project both faces of a flat glove drawing onto the character's actual
+// hand. The body topology keeps individual digit webs and articulation even
+// on rigs with different numbers of finger joints. Cutouts trim both faces.
+static void trace_hand(Sheet& out,const Pattern& p,Id index,const Body& b) {
+    const auto& panel=p.panels[index];
+    const Id wrist=b.soma?(panel.hand>0?13:19):(panel.hand>0?10:18);
+    const V3 origin=b.joint(wrist);
+    auto along=b.joint(wrist+(b.soma?2:3))-origin;
+    if (glm::length(along)<.01f) fail("Missing hand axis.");
+    along=glm::normalize(along);
+    const auto thumb=b.joint(wrist+1)-origin;
+    const auto lateral=thumb-along*glm::dot(thumb,along);
+    if (glm::length(lateral)<.001f) fail("Missing thumb direction.");
+    const auto across=glm::normalize(lateral);
+    const float h=b.height/1.78f;
+    const float gap=(p.block==13U?p.dimensions[0]:1.f)*.001f*h;
+    // Skin sections may duplicate vertices at texture seams. The glove
+    // has a new chart and needs one continuous shell across those splits.
+    std::map<std::array<int,3>,Id> map;
+    const auto first=out.points.size(),start=out.faces.size();
+    std::vector<V3> normals;
+    for (auto t:b.faces) {
+        std::array<V2,3> uv;
+        bool keep=true;
+        for (Id k=0;k<3;++k) {
+            const auto& v=b.vertices.at(t[k]);
+            const auto q=v.p-origin;
+            if (glm::length(q)>.28f*h || glm::dot(q,along)<-.050f*h) {keep=false;break;}
+            uv[k]={glm::dot(q,across),-glm::dot(q,along)};
+            if (!solid(uv[k],panel)) {keep=false;break;}
+        }
+        if (!keep) continue;
+        for (Id k=0;k<3;++k) if (glm::length(uv[k]-uv[(k+1)%3])<.000002f) keep=false;
+        if (!keep) continue;
+        for (Id k=0;k<3;++k) {
+            const auto q=glm::round(b.vertices[t[k]].p*1000000.f);
+            auto& id=map.try_emplace({int(q.x),int(q.y),int(q.z)},UINT32_MAX).first->second;
+            if (id==UINT32_MAX) {
+                if (out.points.size()>=max_points) fail("Too many points in the hand tracing.");
+                const auto& v=b.vertices[t[k]];
+                id=Id(out.points.size());
+                out.points.push_back({uv[k],index,id});
+                normals.push_back(v.normal);
+                out.positions.push_back(v.p+panel.origin);
+            }
+            t[k]=id;
+        }
+        if (panel.back) std::swap(t[1],t[2]);
+        out.faces.push_back(t);
+    }
+    if (first==out.points.size()) fail("The drawing no longer covers the hand.");
+    // Smooth the offset field along the surface, never between fingers.
+    // Bridge small recesses such as the nail folds without shrinking knuckles.
+    std::vector<V3> sum(normals.size());
+    std::vector<float> weight(normals.size());
+    const auto spread=[&](auto sample) {
+        std::fill(sum.begin(),sum.end(),V3(0));
+        std::fill(weight.begin(),weight.end(),0.f);
+        for (auto j=start;j<out.faces.size();++j) {
+            const auto t=out.faces[j];
+            for (Id k=0;k<3;++k) {
+                const auto i=t[k]-first;
+                sum[i]+=sample(t[(k+1)%3]-first)+sample(t[(k+2)%3]-first);
+                weight[i]+=2;
+            }
+        }
+    };
+    for (int pass=0;pass<5;++pass) {
+        spread([&](size_t i){return normals[i];});
+        for (size_t i=0;i<normals.size();++i) {
+            const auto v=normals[i]+sum[i]/weight[i];
+            if (glm::length(v)>.00001f) normals[i]=glm::normalize(v);
+        }
+    }
+    for (size_t i=0;i<normals.size();++i) out.positions[first+i]+=gap*normals[i];
+    for (int pass=0;pass<5;++pass) {
+        spread([&](size_t i){return out.positions[first+i];});
+        for (size_t i=0;i<normals.size();++i) {
+            auto& x=out.positions[first+i];
+            const auto delta=sum[i]/weight[i]-x;
+            const auto lift=glm::dot(delta,normals[i]);
+            x+=std::min(.42f,.00012f*h/std::max(.00001f,glm::length(delta)))*
+                (delta-normals[i]*std::min(0.f,lift));
+        }
+    }
+}
+
+Sheet cut(const Pattern& p,const Body* body) {
     validate(p);
     Sheet out;
     std::map<Edge,Id> divisions;
@@ -342,8 +465,44 @@ Sheet cut(const Pattern& p) {
     });
     for (auto seam:p.seams)
         divisions[seam.a]=divisions[seam.b]=std::max(divisions[seam.a],divisions[seam.b]);
+    // Preserve every break in a mould (notably the edge of a sole).
+    // A hand-edited outline falls back to constrained triangulation.
+    std::array<bool,max_panels> grid{};
+    if (p.formed) {
+        for (Id i=0;i<p.panels.size();++i) {
+            const auto& piece=p.panels[i];
+            const auto& rows=piece.guides;
+            if (rows.empty() || piece.rings.size()!=1) continue;
+            Ring outline{{rows.front().left,rows.front().y}};
+            for (const auto& g:rows) outline.emplace_back(g.right,g.y);
+            for (auto j=rows.size();j-->1;) outline.emplace_back(rows[j].left,rows[j].y);
+            grid[i]=outline==piece.rings.front();
+        }
+        // Opposite edges and sewn neighbours share their sampling count.
+        bool changed=true;
+        while (changed) {
+            changed=false;
+            const auto match=[&](Edge a,Edge b) {
+                auto& x=divisions.at(a);
+                auto& y=divisions.at(b);
+                if (x!=y) {x=y=std::max(x,y);changed=true;}
+            };
+            for (auto s:p.seams) match(s.a,s.b);
+            for (Id i=0;i<p.panels.size();++i) if (grid[i]) {
+                const auto n=Id(p.panels[i].guides.size());
+                divisions.at({i,0,0})=std::max(2U,divisions.at({i,0,0}));
+                match({i,0,0},{i,0,n});
+                for (Id j=1;j<n;++j) match({i,0,j},{i,0,2*n-j});
+            }
+        }
+    }
     for (Id i=0;i<p.panels.size();++i) {
         const auto& panel=p.panels[i];
+        if (panel.hand) {
+            if (!body) fail("Fit a body before cutting a hand tracing.");
+            trace_hand(out,p,i,*body);
+            continue;
+        }
         const Id base=Id(out.points.size());
         const auto add=[&](V2 local) {
             if (out.points.size()>=max_points) fail("Too many particles. Increase mesh spacing.");
@@ -401,6 +560,39 @@ Sheet cut(const Pattern& p) {
                 path.push_back(k+1==ring.size()?first:Id(out.points.size()));
                 for (Id l=0;l<n;++l) border.emplace_back(path[l],path[l+1]);
             }
+        }
+        if (grid[i]) {
+            const auto n=Id(panel.guides.size());
+            auto prior=stitches.at({i,0,0});
+            const Id cols=Id(prior.size()-1);
+            std::vector<Id> next(cols+1);
+            for (Id j=1;j<n;++j) {
+                const auto& left=stitches.at({i,0,2*n-j});
+                const auto& right=stitches.at({i,0,j});
+                for (Id k=1;k<right.size();++k) {
+                    next.front()=left[left.size()-1-k];
+                    next.back()=right[k];
+                    for (Id x=1;x<cols;++x) {
+                        if (j==n-1 && k+1==right.size()) next[x]=stitches.at({i,0,n})[cols-x];
+                        else next[x]=add(glm::mix(out.points[next.front()].local,out.points[next.back()].local,float(x)/cols));
+                    }
+                    for (Id x=0;x<cols;++x) {
+                        Triangle a{prior[x],next[x],next[x+1]},b{prior[x],next[x+1],prior[x+1]};
+                        // At a sewn corner, never triangulate across the
+                        // two boundary edges. The opposite panel would
+                        // contain the very same triangle after welding.
+                        if ((j==1 && k==1 && x+1==cols) ||
+                            (j+1==n && k+1==right.size() && x==0)) {
+                            a={prior[x],next[x],prior[x+1]};
+                            b={prior[x+1],next[x],next[x+1]};
+                        }
+                        if (panel.back) {std::swap(a[1],a[2]);std::swap(b[1],b[2]);}
+                        out.faces.push_back(a);out.faces.push_back(b);
+                    }
+                    prior.swap(next);
+                }
+            }
+            continue;
         }
         V2 lo(4),hi(-4);
         for (auto v:panel.rings.front()) { lo=glm::min(lo,v); hi=glm::max(hi,v); }

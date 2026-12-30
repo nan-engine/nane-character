@@ -384,10 +384,12 @@ void prepare_character_game_mesh(CharacterMeshBuildResult& mesh, std::vector<Bak
         std::span<const unsigned> section =
             std::span(mesh.indices).subspan(part.first_index, part.index_count);
         part.first_index = static_cast<unsigned>(out.indices.size());
-        const bool has_drapes = std::ranges::any_of(outfit, [&](const auto& garment) {
-            return !garment.drapes.empty() && part.name == tailoring::names.at(garment.pattern.slot);
+        const bool keep_topology = std::ranges::any_of(outfit, [&](const auto& garment) {
+            return (!garment.drapes.empty() || tailoring::has_details(garment.pattern)) &&
+                   part.name == tailoring::names.at(garment.pattern.slot);
         });
-        if (has_drapes && !section.empty()) {
+        if (keep_topology && !section.empty()) {
+            // Preserve thin braided strands and relief at the edge of an outsole.
             // Preserve the welded shell's vertex order, including its lining
             // and rim. Cloth morphs address these vertices by recipe index.
             const auto [first, last] = std::ranges::minmax(section);

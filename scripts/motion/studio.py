@@ -205,7 +205,18 @@ def blender(job):
             write_clip(job['name'], data['names'].tolist(), float(data['fps']), data['t'], data['q'],bool(data['loop']))
 
 
+def require_private_workspace():
+    work = Path.cwd().resolve()
+    for directory in (work, *work.parents):
+        if (directory / "assets/store.nane").is_dir():
+            raise ValueError("Dev V2: do not run the raw character worker inside a project. "
+                             "Open Character Studio with --project and use new_character, "
+                             "tailoring bake and save_character. Use a private temporary "
+                             "directory outside the project for standalone tests.")
+
+
 def run(job):
+    require_private_workspace()
     action = job['action']
     if action == 'fit_target':
         from tailor_transfer import transfer
@@ -242,7 +253,14 @@ def run(job):
         Path('request.json').write_text(json.dumps(job), encoding='utf8')
         blender(job)
         return {}
-    if action in ('generate', 'install'):
+    result = {}
+    if action in ('gemx', 'gemx_setup'):
+        import gemx_runtime
+        result['capture'] = gemx_runtime.run(job)
+        if action == 'gemx_setup':
+            return result
+        p, q = read_take('source.npz', job)
+    elif action in ('generate', 'install'):
         tag = job['model']
         if tag not in runtime.CPP or job['version'] not in (['v1', 'v1.1', 'v1.2'] if tag == 'rp' else ['v1', 'v1.1']):
             raise ValueError('Unsupported model')
@@ -269,11 +287,10 @@ def run(job):
         p, q = read_take(job['source'], job)
     else:
         raise ValueError('Unknown motion job')
-    if action == 'generate':
+    if action in ('generate', 'gemx'):
         runtime.progress('Preparing character preview')
     names, p, q = retarget(job, p, q, action == 'keys')
     write_clip(job['name'], names, job.get('fps', 30), p, q, job.get('loop', True))
-    result = {}
     if '_detail' in job:
         job.pop('_detail').tofile('soma77.f32')
         result['soma77'] = True
@@ -283,6 +300,11 @@ def run(job):
 
 
 if __name__ == '__main__':
+    # Refuse before writing even the worker's result.json into a Dev project.
+    try:
+        require_private_workspace()
+    except ValueError as error:
+        sys.exit(str(error))
     try:
         result = run(json.loads(Path('request.json').read_text(encoding='utf8')))
     except Exception as error:

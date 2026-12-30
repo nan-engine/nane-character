@@ -49,24 +49,32 @@ void DrapeBake::prepare(CharacterMeshBuildResult& mesh,std::vector<std::uint8_t>
     Header next=previous;
     std::array<Id,slots.size()> first{};
     std::array<Id,slots.size()> base{};
+    std::array<std::vector<Id>,slots.size()> attachments;
     for (const auto& g:outfit) if (!g.drapes.empty()) {
         const Id slot=g.pattern.slot;
         const auto part=std::ranges::find(mesh.submeshes,names.at(slot),&CharacterSubmeshBuild::name);
         ClothShell shell;
         shell.build(g.pattern,g.sheet);
-        if (part==mesh.submeshes.end() || part->index_count!=3*shell.faces.size() ||
+        const auto trim=garment_details(g.pattern,g.sheet,shell,g.skin);
+        const auto count=shell.positions.size()+trim.vertices.size();
+        if (part==mesh.submeshes.end() || part->index_count!=3*(shell.faces.size()+trim.faces.size()) ||
             part->first_index>mesh.indices.size() || part->index_count>mesh.indices.size()-part->first_index)
             throw std::runtime_error("The published garment does not match its pattern. Bake again.");
         // Verify the actual final vertex order after head and groom insertions.
         auto offset=part->first_index;
         const auto start=mesh.indices.at(offset)-shell.faces.front()[0];
-        if (start>mesh.vertices.size() || shell.positions.size()>mesh.vertices.size()-start ||
-            shell.positions.size()>UINT32_MAX-start || start<previous.prefix)
+        if (start>mesh.vertices.size() || count>mesh.vertices.size()-start ||
+            count>UINT32_MAX-start || start<previous.prefix)
             throw std::runtime_error("Invalid cloth range in the published mesh.");
         for (const auto& t:shell.faces) for (Id i:t)
             if (mesh.indices[offset++]!=start+i) throw std::runtime_error("Cloth topology changed during baking.");
-        for (Id i=0;i<shell.positions.size();++i) {
-            auto expected=g.skin.at(shell.source[i]);
+        for (const auto& t:trim.faces) for (Id i:t)
+            if (mesh.indices[offset++]!=start+shell.positions.size()+i)
+                throw std::runtime_error("Trim topology changed during baking.");
+        attachments[slot].reserve(trim.vertices.size());
+        for (const auto& v:trim.vertices) attachments[slot].push_back(v.source);
+        for (Id i=0;i<count;++i) {
+            auto expected=i<shell.positions.size()?g.skin.at(shell.source[i]):trim.vertices[i-shell.positions.size()].skin;
             auto actual=mesh.skin_vertices[start+i];
             // Skin I/O clears unused joint IDs and renormalizes nonzero
             // weights on each round trip. Compare the resulting influences.
@@ -77,7 +85,7 @@ void DrapeBake::prepare(CharacterMeshBuildResult& mesh,std::vector<std::uint8_t>
                 throw std::runtime_error("Animated cloth and its recipe have different weights.");
         }
         base[slot]=start;
-        next.prefix=std::max(next.prefix,start+Id(shell.positions.size()));
+        next.prefix=std::max(next.prefix,start+Id(count));
         auto group=std::ranges::find_if(groups_,[&](const auto& x){return same_drivers(x.samples,g.drapes);});
         if (group!=groups_.end()) first[slot]=group->first;
         else {
@@ -111,8 +119,8 @@ void DrapeBake::prepare(CharacterMeshBuildResult& mesh,std::vector<std::uint8_t>
         for (Id i=0;i<g.drapes.size();++i) {
             const auto shape=drape_delta(g,shell,*g.drapes[i]);
             const auto offset=sizeof(Header)+plane*(first[slot]+2*i-next.first)+std::size_t(base[slot])*stride;
-            for (Id j=0;j<shape.size();++j) {
-                const auto& v=shape[j];
+            for (Id j=0;j<shape.size()+attachments[slot].size();++j) {
+                const auto& v=shape.at(j<shape.size()?j:attachments[slot][j-shape.size()]);
                 write_delta(data.data()+offset+j*stride,v.position,v.normal);
                 write_delta(data.data()+offset+plane+j*stride,v.remainder,{});
             }

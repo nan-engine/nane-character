@@ -507,6 +507,10 @@ class WardrobeTests(unittest.TestCase):
             # Two sewn triangles, opposite lining and two extra rim corners.
             front = [[0, 1, 2], [3, 4, 5]]
             recipe = [dict(vertices=[[]]*6, triangles=front)]
+            recipe += [dict(pattern=dict(slot=i, formed=i in (3, 4, 5)), vertices=[], triangles=[])
+                       for i in range(1, 7)]
+            self.assertEqual(tailor_pose_fit.formed_sections(recipe),
+                             {'cloth_footwear', 'cloth_headwear', 'cloth_gloves'})
             (author.root/'tailoring.json').write_text(json.dumps(recipe))
             tri = np.array(front+[[6, 8, 7], [9, 11, 10], [12, 13, 1]])
             v = np.zeros((14, 12), float)

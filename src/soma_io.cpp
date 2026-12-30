@@ -135,6 +135,10 @@ Document read_document(const std::filesystem::path& file, const CookedSkeletonAs
         check(depth < 12);
         return true;
     });
+    return decode_document(j, rig);
+}
+Document decode_document(const Json& j, const CookedSkeletonAsset& rig) {
+    check(supported(rig));
     check(j.at("schema") == "nane.soma.layers/1" && j.at("bind").size() == joints);
     for (int b = 0; b < joints; ++b) {
         const auto& bone = rig.bones[b];

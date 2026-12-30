@@ -4,6 +4,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 namespace nane {
+struct DevCharacters;
 
 void snapshot_gnm_base(const std::filesystem::path& model, const std::filesystem::path& to,
                        std::size_t materials, bool replace_groom = false);
@@ -29,6 +30,6 @@ bool wardrobe_source_current(const std::filesystem::path& assets, const nlohmann
 // editable model, and the runtime model retains the original bone palette.
 void publish_imported_model(const std::filesystem::path& assets,
     const std::filesystem::path& document, const nlohmann::json& previous,
-    nlohmann::json& next);
+    nlohmann::json& next, DevCharacters* dev = nullptr);
 
 } // namespace nane

@@ -78,7 +78,10 @@ void change_character_trash(const Path& project, const CharacterTrashEntry& entr
     const auto live = project/doc;
     const auto archived = project/destination;
     if (entry.hidden) {
-        if (!fs::is_regular_file(live)) throw std::runtime_error("The game model is missing.");
+        const auto archive=Path("art/studio/characters")/(doc.stem().stem().wstring()+L".nanestudio");
+        if (!fs::is_regular_file(live) && !(doc.parent_path().parent_path()=="assets/characters" &&
+            doc.parent_path().filename()==doc.stem().stem() && unlinked(project,archive) && fs::is_regular_file(project/archive)))
+            throw std::runtime_error("The game model is missing.");
         if (restore) {
             if (!fs::is_directory(archived) || !fs::remove(archived))
                 throw std::runtime_error("The hidden character entry is missing.");

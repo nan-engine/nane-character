@@ -35,14 +35,32 @@ def palettes(poses, target):
     return samples
 
 
-def shell_pairing(source, part):
-    """Match the saved triangle stream before pairing the two layers and rim copies."""
+# Stable slot order in the Tailor recipe, shared with tailoring::names.
+SECTIONS = ('cloth_upper', 'cloth_lower', 'cloth_outer', 'cloth_footwear',
+            'cloth_headwear', 'cloth_gloves', 'cloth_neckwear')
+
+
+def read_recipe(source):
     if source.doc.get('studio_tailoring') != 'tailoring.json':
         raise ValueError('Fold fitting requires a saved Tailor recipe.')
     recipe = json.loads(child(source.root, 'tailoring.json', '.json', 64 << 20).read_bytes())
-    if not isinstance(recipe, list) or len(recipe) > 3:
+    if not isinstance(recipe, list) or len(recipe) > len(SECTIONS):
         raise ValueError('Invalid garment list in the Tailor recipe.')
-    for data in recipe:
+    return recipe
+
+
+def formed_sections(recipe):
+    return {name for slot, name in enumerate(SECTIONS)
+            if any(item.get('pattern', {}).get('slot') == slot and item['pattern'].get('formed')
+                   for item in recipe)}
+
+
+def shell_pairing(source, part, recipe=None):
+    """Match the saved triangle stream before pairing the two layers and rim copies."""
+    for data in read_recipe(source) if recipe is None else recipe:
+        slot = data.get('pattern', {}).get('slot')
+        if slot is not None and part.name in SECTIONS and slot != SECTIONS.index(part.name):
+            continue
         n, count = len(data['vertices']), len(data['triangles'])
         if not (0 < n <= 12000 and 0 < count <= 36000 and count*2 <= len(part.faces) <= count*8):
             continue
@@ -352,8 +370,8 @@ def contact_guard(skin, weights, part, vertices, layout, samples, surfaces, vali
     return original[first], [(a, a) for a, _ in checks]
 
 
-def fit_shell(source, target, part, v, skin, samples, colliders):
-    layout = shell_pairing(source, part)
+def fit_shell(source, target, part, v, skin, samples, colliders, recipe=None):
+    layout = shell_pairing(source, part, recipe)
     first, second, point_faces, point = layout
     top, bottom = v[first, :3].astype(float), v[second, :3].astype(float)
     edges = np.unique(np.sort(np.vstack([point_faces[:, [0, 1]], point_faces[:, [1, 2]],
@@ -477,12 +495,21 @@ def fit_poses(source, target, plan, rows, poses):
     if not samples:
         return
     initial = plan.copy()
+    if not any(item[0].name.startswith('cloth_') for item in plan):
+        return
+    recipe = read_recipe(source)
+    formed = formed_sections(recipe)
     validate_weights(target.weights, target, target.doc['name'])
     for index, (item, row) in enumerate(zip(plan, rows)):
         part, name, existing, v, skin, material = item
         if not part.name.startswith('cloth_'):
             continue
-        updated, report = fit_shell(source, target, part, v, skin, samples, obstacles(target, plan, part))
+        # The base transfer already fitted these to the target skeleton.
+        # The fold pass must not remap eyelets or lugs onto cloth vertices.
+        if part.name in formed:
+            row['fold_fit_skipped'] = 'formed'
+            continue
+        updated, report = fit_shell(source, target, part, v, skin, samples, obstacles(target, plan, part), recipe)
         for sample, entry in zip(poses, report['poses']):
             entry['label'] = sample['label']
         row['fold_fit'] = report

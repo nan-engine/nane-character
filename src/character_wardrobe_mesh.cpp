@@ -325,7 +325,7 @@ CharacterWardrobeMeshOutputs build_character_wardrobe_meshes(const CharacterWard
         bottom.push_back(Model::shorts);
         break;
     }
-    switch (w.footwear_style) {
+    if (!tailoring::find(in.package.tailored, 3)) switch (w.footwear_style) {
     case FootwearStyle::barefoot:
         break;
     case FootwearStyle::boots:
@@ -345,7 +345,7 @@ CharacterWardrobeMeshOutputs build_character_wardrobe_meshes(const CharacterWard
         top.push_back(Model::hood);
     if (w.has_pauldrons)
         bottom.push_back(Model::pauldrons);
-    if (w.has_gloves)
+    if (w.has_gloves && !tailoring::find(in.package.tailored, 5))
         bottom.push_back(Model::gloves);
     if (w.has_cape && !tailoring::find(in.package.tailored, 2))
         bottom.push_back(Model::cape);

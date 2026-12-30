@@ -24,8 +24,11 @@ struct StudioTailoring {
     [[nodiscard]] const std::string& clip_name() const {return clip_.name;}
     void choose(Id slot);
     void start(Pattern,const tailoring::Garment* resume=nullptr);
+    void set_footwear(const tailoring::Footwear&);
+    [[nodiscard]] const tailoring::GarmentDetails& detail_mesh();
+    void wireframe(bool value) {wire_=value;}
     void set_pin(Id vertex,V3 target,bool toggle=true);
-    void recut(Pattern);
+    void recut(Pattern,bool preserve=true);
     void test_pose(Id pose,float blend,bool physical,bool heat,Id bone,std::optional<float> spread={});
     void fit_mode();
     void advance();
@@ -75,6 +78,9 @@ private:
     struct Pixel { float z=-1.e10f; Id face=UINT32_MAX; };
     struct Screen {V2 p;float z;ImU32 color;};
     std::vector<Screen> mannequin_,fabric_;
+    tailoring::GarmentDetails details_,support_details_;
+    bool refresh_details_=true;
+    void footwear_controls();
     std::vector<Face> faces_;
     std::vector<Pixel> depth_;
     void draw_fit(ImDrawList&,V2 tl,V2 br,bool atlas,bool texture,Id body_size);
@@ -123,7 +129,8 @@ private:
     Id piece_{};
     Tool tool_=Tool::move;
     bool strain_{},thickness_map_{},wire_{},reverse_{},pin_mode_{},single_{},cut_active_{},resume_{};
-    bool show_grid_=true, snap_=true, all_fabric_{},compact_{};
+    bool show_grid_=true, snap_=true, all_fabric_{},compact_{},match_material_{};
+    int station_{};
     int view_=0;
     std::string hint_;
     void select(Id);

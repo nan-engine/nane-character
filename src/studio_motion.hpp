@@ -2,6 +2,7 @@
 #include "skeletal_animation.hpp"
 #include "soma_animation.hpp"
 #include "character_trash.hpp"
+#include "dev_character_store.hpp"
 #include <nlohmann/json.hpp>
 #include <array>
 #include <filesystem>
@@ -25,6 +26,7 @@ struct StudioMotion {
     struct Take {
         std::string label;
         Json job;
+        std::string store_key{};
     };
     struct Process;
     StudioMotion();
@@ -32,6 +34,7 @@ struct StudioMotion {
     StudioMotion(const StudioMotion&) = delete;
     StudioMotion& operator=(const StudioMotion&) = delete;
     void scan(CharacterStudioShell&);
+    DevCharacters dev;
     void attach(CharacterStudioShell&);
     void library(CharacterStudioShell&, ICharacterStudioTool&);
     std::vector<CharacterTrashEntry> trash;
@@ -39,6 +42,17 @@ struct StudioMotion {
     CharacterTrashEntry active_entry(const CharacterStudioShell&) const;
     void change_trash(CharacterStudioShell&, ICharacterStudioTool&, CharacterTrashEntry, bool restore);
     void animations(CharacterStudioShell&);
+    void capture_panel(CharacterStudioShell&, bool soma_rig);
+    bool capturing() const noexcept;
+    void check_capture_models();
+    std::string capture_device(const std::string& backend_name) const;
+    int capture_backend{}, capture_dml{-1}, capture_cuda{-1};
+    std::string capture_dxgi_label, capture_cuda_label;
+    std::array<char, 121> capture_name{"capture"};
+    float capture_start{}, capture_duration{};
+    bool capture_rotation{}, capture_edit{true};
+    Path capture_video;
+    Json capture_ready=Json::object(), capture_report=Json::object();
     void properties(CharacterStudioShell&);
     void face_panel(CharacterStudioShell&);
     struct Body {
@@ -53,7 +67,7 @@ struct StudioMotion {
             torso, neck, shoulders, upper_arm, forearm, pelvis, thigh, shin, chest, waist, hips,
             arms, thighs, calves, hands, feet, head, body_pca, face_pca, skin, hair, eyes, base_top, base_bottom)
     };
-    bool has_body{}, body_ready{}, has_portrait{};
+    bool has_body{}, body_ready{}, has_portrait{}, binary_project{};
     int body_page{1}, face_page{1};
     Body body{}, body_edit{};
     void body_panel(CharacterStudioShell&, bool properties);
@@ -87,7 +101,7 @@ struct StudioMotion {
     void save_copy(CharacterStudioShell&);
     AnimationClip body_preview(const CookedSkeletonAsset&,bool stationary);
     AnimationClip match_source(const CharacterStudioShell&,const std::string&,soma::Extension&) const;
-    Path layers_path() const;
+    soma::Document open_layers(const CharacterStudioShell&) const;
     std::string save_layers(CharacterStudioShell&,const StudioSoma&);
     int new_frames{61},new_rate{30};
     bool has_clip(const CharacterStudioShell&, const std::string& name) const;

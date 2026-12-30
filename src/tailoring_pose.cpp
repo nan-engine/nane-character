@@ -9,11 +9,7 @@
 #include <stdexcept>
 
 namespace nane::tailoring {
-namespace {
-using Matrix=glm::mat4;
-using Matrices=std::span<const Matrix>;
-
-V3 deform(V3 p,const CookedSkinVertex& skin,Matrices motion,float w=1) {
+V3 deform(V3 p,const CookedSkinVertex& skin,std::span<const glm::mat4> motion,float w) {
     if (motion.empty()) return p;
     V3 q{};
     for (Id k=0;k<4;++k) if (skin.weights[k]>0) {
@@ -22,6 +18,9 @@ V3 deform(V3 p,const CookedSkinVertex& skin,Matrices motion,float w=1) {
     }
     return q;
 }
+namespace {
+using Matrix=glm::mat4;
+using Matrices=std::span<const Matrix>;
 V3 normal(V3 v) {return glm::dot(v,v)>1.e-15f?glm::normalize(v):V3(0,1,0);}
 void append_garment(Body& support,const Garment& g,float height,Matrices motion,const PoseMix& mix={}) {
     const auto& s=g.sheet;
@@ -42,7 +41,56 @@ void append_garment(Body& support,const Garment& g,float height,Matrices motion,
         const auto n=glm::cross(support.vertices[b].p-p,support.vertices[c].p-p);
         for (auto j:face) normals[s.points[j].weld]+=n;
     }
+    if (g.pattern.formed && g.pattern.slot==4) {
+        // The fabric turns back over itself at a folded band. Its lining
+        // faces out there. A layer worn on top must still be pushed away
+        // from the head rather than being pulled into the fold.
+        V3 lo(10),hi(-10);
+        for (Id i=0;i<s.points.size();++i) {
+            lo=glm::min(lo,support.vertices[first+i].p);
+            hi=glm::max(hi,support.vertices[first+i].p);
+        }
+        const auto center=(lo+hi)*.5f;
+        for (Id i=0;i<s.points.size();++i) {
+            auto& n=normals[s.points[i].weld];
+            if (glm::dot(n,support.vertices[first+i].p-center)<0) n=-n;
+        }
+    }
     for (Id i=0;i<s.points.size();++i) support.vertices[first+i].normal=normal(normals[s.points[i].weld]);
+}
+// The support mesh is also used for rendering and pose correspondence.
+// Reserve room above it for outward trim without moving that mesh or
+// pushing top layers into the individual gaps between cords.
+void trim_clearance(std::vector<float>& depth,const Garment& g,float height,std::size_t first) {
+    if (!has_details(g.pattern)) return;
+    const auto& s=g.sheet;
+    ClothShell shell;
+    shell.build(g.pattern,s);
+    const auto trim=garment_details(g.pattern,s,shell,g.skin);
+    std::vector<float> field(s.points.size());
+    const float scale=height/g.pattern.height;
+    for (const auto& v:trim.vertices) {
+        const auto i=v.source;
+        const auto d=v.p-shell.positions[i];
+        auto& lift=field[s.points[i].weld];
+        lift=std::max(lift,glm::dot(d,shell.normals[i])*scale);
+    }
+    // Spread the peak into neighbouring triangles. Limit the slope so a
+    // coarse cloth triangle spanning the bow also clears the knot.
+    auto next=field;
+    for (int pass=0;pass<7;++pass) {
+        for (auto face:s.faces) for (Id j=0;j<3;++j) {
+            const auto a=s.points[face[j]].weld,b=s.points[face[(j+1)%3]].weld;
+            if (field[a]<=0 && field[b]<=0) continue;
+            const float drop=.11f*scale*glm::length(shell.positions[a]-shell.positions[b]);
+            next[a]=std::max(next[a],field[b]-drop);
+            next[b]=std::max(next[b],field[a]-drop);
+        }
+        field=next;
+    }
+    depth.resize(first+s.faces.size());
+    for (std::size_t i=0;i<s.faces.size();++i) for (Id v:s.faces[i])
+        depth[first+i]=std::max(depth[first+i],field[s.points[v].weld]);
 }
 } // namespace
 
@@ -51,8 +99,10 @@ void Simulation::layers(const Outfit& o,Id active_slot,Matrices motion,bool corr
     support_.faces.clear();
     seat_=half_seat_=V3(0);
     layer_count_=0;
+    trim_relief_.clear();
     for (const auto& g:o) if (below(g.pattern.slot,active_slot)) {
         const auto mix=corrected?drape_mix(g.drapes,body_.rig,motion):PoseMix{};
+        trim_clearance(trim_relief_,g,body_.height,support_.faces.size());
         append_garment(support_,g,body_.height,motion,mix);
         ++layer_count_;
     }
@@ -101,10 +151,14 @@ void Simulation::support_contact(bool refresh) {
             if (refresh && (c.margin==0 || glm::length(v-c.point)>=c.margin)) {
                 const auto q=support_collider_.nearest(support_,v);
                 const auto distance=std::sqrt(q.distance2);
-                c=distance<.032f?Contact{q.p,q.n,0,q.face>=layer_faces_}:Contact{v,{},distance-.025f};
+                const float trim=q.face<trim_relief_.size()?trim_relief_[q.face]:0;
+                c=distance<.032f+trim?Contact{q.p,q.n,0,q.face>=layer_faces_,trim}:Contact{v,{},distance-.025f-trim};
             }
             if (c.margin==0) {
-                const float margin=c.rigid?seat_gap:clearance_[i]+.001f;
+                // At coarser cuts the fabric spans the relief with a chord.
+                // Keep a sampling allowance for its sag between contacts.
+                const float sag=std::min(.28f*spacing_,.32f*c.relief);
+                const float margin=c.rigid?seat_gap:clearance_[i]+.001f+c.relief+sag;
                 const float gap=glm::dot(v-c.point,c.normal);
                 if (gap<margin && gap>-.035f) v+=c.normal*(margin-gap);
             }
@@ -311,6 +365,7 @@ Collider::ArmContacts Collider::arm_contacts(const Body& b) const {
 
 void Simulation::pose(const Body& bind,const Garment& g,const Outfit& other,Id test,float blend,bool physical,
                       Pattern& active,Matrices clip,float spread,bool corrected) {
+    if (g.pattern.formed) physical=false;
     if (!(spread>=0 && spread<=30)) throw std::runtime_error("Use 0 to 30 degrees of arm spread.");
     if (test==clip_pose) {
         if (clip.empty() || clip.size()!=bind.bones) throw std::runtime_error("Select a clip in Studio first.");

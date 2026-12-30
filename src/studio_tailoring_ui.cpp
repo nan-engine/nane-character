@@ -31,6 +31,7 @@ void StudioTailoring::prepare_atlas(RenderGui& gui,RenderPreview& preview) {
         lining_uv_.resize(sim.sheet().points.size());
         IconRgbaImage pixels{size,size,preview_atlas(pattern,sim.sheet(),size,uv_,lining_uv_)};
         support_uv_.clear();
+        support_details_={};
         // Stack material atlases to keep the entire outfit in one GUI draw.
         // Geometry and UVs use exactly the same layer order as contact.
         const auto count=1+std::ranges::count_if(outfit,[&](const auto& g){return below(g.pattern.slot,pattern.slot);});
@@ -44,6 +45,27 @@ void StudioTailoring::prepare_atlas(RenderGui& gui,RenderPreview& preview) {
             for (auto uv:local_uv) support_uv_.push_back({uv.x,(uv.y+float(pixels.height/size))/float(count)});
             pixels.pixels.insert(pixels.pixels.end(),tile.begin(),tile.end());
             pixels.height+=size;
+        }
+        // Hardware on a previously baked boot stays visible when fitting
+        // trousers. Only the shell participates in the cloth contact BVH.
+        Id layer=1;
+        for (const auto& g:outfit) if (below(g.pattern.slot,pattern.slot)) {
+            if (has_details(g.pattern)) {
+                ClothShell rest;
+                rest.build(g.pattern,g.sheet);
+                auto mesh=garment_details(g.pattern,g.sheet,rest,g.skin);
+                const Id first=Id(support_details_.vertices.size());
+                for (auto v:mesh.vertices) {
+                    v.p*=sim.body().height/g.pattern.height;
+                    support_uv_.push_back({v.uv.x,(1-v.uv.y+float(layer))/float(count)});
+                    support_details_.vertices.push_back(v);
+                }
+                for (auto t:mesh.faces) {
+                    for (auto& i:t) i+=first;
+                    support_details_.faces.push_back(t);
+                }
+            }
+            ++layer;
         }
         RenderPreview next;
         std::string issue;
@@ -60,7 +82,7 @@ void StudioTailoring::prepare_atlas(RenderGui& gui,RenderPreview& preview) {
 void StudioTailoring::choose(Id slot) {
     if (slot>=slots.size()) throw std::runtime_error("Unknown slot.");
     const auto* g=find(outfit,slot);
-    if (!g) start(draft(sim.body(),slot==0?0:slot==1?3:4));
+    if (!g) start(draft(sim.body(),defaults[slot]));
     else {
         auto p=g->pattern;
         resize(p,sim.body().height);
@@ -69,6 +91,7 @@ void StudioTailoring::choose(Id slot) {
 }
 void StudioTailoring::select(Id i) {
     piece_=i;
+    station_=0;
     selected_.reset();
     pending_.reset();
     moving_.reset();
@@ -82,7 +105,7 @@ void StudioTailoring::start(Pattern p,const Garment* resume) {
     sim.layers(outfit,p.slot);
     sim.reset(p,resume);
     manual_.clear();
-    auto_.clear();
+    auto_.clear();refresh_details_=true;
     if (resume && resume->hand_weights) manual_=resume->skin;
     corrected_=true;
     samples_={};
@@ -93,7 +116,8 @@ void StudioTailoring::start(Pattern p,const Garment* resume) {
     refresh_atlas_=true;
     auto skirt=std::ranges::find_if(pattern.panels,[](const auto& a){return a.sector>0 || a.hoop>0;});
     select(skirt==pattern.panels.end()?0:Id(skirt-pattern.panels.begin()));
-    play=!resume;
+    match_material_=pattern.slot==3;
+    play=!resume && !pattern.formed;
     dirty=false;
     clock_=0;
     held_.reset();
@@ -104,6 +128,13 @@ void StudioTailoring::start(Pattern p,const Garment* resume) {
     focus_={0.f,sim.body().height*.5f,0.f};
     pitch_=.025f;
     scale_=1.f;
+    if (pattern.slot>=3) {
+        V3 lo(10),hi(-10);
+        for (auto v:sim.sheet().positions) {lo=glm::min(lo,v);hi=glm::max(hi,v);}
+        focus_=(lo+hi)*.5f;
+        scale_=std::clamp(.74f*sim.body().height/std::max({hi.x-lo.x,hi.y-lo.y,hi.z-lo.z,.1f}),1.f,6.f);
+        if (pattern.slot==3) {angle_=.65f;pitch_=.27f;}
+    }
     error.clear();
 }
 Outfit StudioTailoring::finish(Result result) const {
@@ -122,7 +153,7 @@ void StudioTailoring::remember() {
 }
 void StudioTailoring::abort(const std::string& message) {
     fit_mode();
-    auto_.clear();
+    auto_.clear();refresh_details_=true;
     if (change_) {
         pattern=std::move(change_->pattern);
         manual_=std::move(change_->manual);
@@ -143,7 +174,7 @@ void StudioTailoring::commit(bool rebuild,bool preserve) {
     try {
         validate(pattern);
         report_.reset();
-        auto_.clear();
+        auto_.clear();refresh_details_=true;
         if (pattern.slot!=change_->pattern.slot) {
             sim.layers(outfit,pattern.slot);
             refresh_atlas_=true;
@@ -152,10 +183,19 @@ void StudioTailoring::commit(bool rebuild,bool preserve) {
         if (rebuild) {
             manual_=sim.recut(pattern,change_->pattern,change_->sheet,change_->manual,preserve);
             refresh_atlas_=true;
-            play=true;
+            play=!pattern.formed;
             layout_.clear();
         } else {
             Garment g{pattern,sim.sheet(),{}};
+            for (Id i=0;i<pattern.panels.size();++i) {
+                const auto& a=pattern.panels[i].fabric;
+                const auto& b=change_->pattern.panels[i].fabric;
+                if (a.thickness!=b.thickness || a.lining!=b.lining || a.fill!=b.fill || a.quilt!=b.quilt) {
+                    g.sheet.gauge.clear();
+                    g.sheet.loft.clear();
+                    break;
+                }
+            }
             sim.reset(pattern,&g);
         }
         undo_.push_back(std::move(*change_));
@@ -166,13 +206,13 @@ void StudioTailoring::commit(bool rebuild,bool preserve) {
         error.clear();
     } catch (const std::exception& e) {abort(e.what());}
 }
-void StudioTailoring::recut(Pattern next) {
+void StudioTailoring::recut(Pattern next,bool preserve) {
     validate(next);
     fit_mode();
     remember();
     pattern=std::move(next);
     select(std::min(piece_,Id(pattern.panels.size()-1)));
-    commit(true);
+    commit(true,preserve);
     if (!error.empty()) throw std::runtime_error(error);
 }
 void StudioTailoring::history(bool back) {
@@ -184,7 +224,7 @@ void StudioTailoring::history(bool back) {
     pattern=std::move(source.back().pattern);
     manual_=std::move(source.back().manual);
     samples_=std::move(source.back().samples);
-    auto_.clear();
+    auto_.clear();refresh_details_=true;
     refresh_atlas_=true;
     Garment g{pattern,std::move(source.back().sheet),{}};
     source.pop_back();
@@ -259,7 +299,7 @@ StudioTailoring::Result StudioTailoring::draw(float seconds) {
     auto result=Result::editing;
     const auto& io=ImGui::GetIO();
     const bool shortcut=!io.WantTextInput && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId);
-    if (shortcut && (!testing_ || physical_) && ImGui::IsKeyPressed(ImGuiKey_Space,false)) play=!play;
+    if (!pattern.formed && shortcut && (!testing_ || physical_) && ImGui::IsKeyPressed(ImGuiKey_Space,false)) play=!play;
     if (shortcut && ImGui::IsKeyPressed(ImGuiKey_Escape,false)) {
         if (pending_ || cut_start_) {pending_.reset();cut_start_.reset();}
         else if (testing_ && !stroke_) fit_mode();
@@ -300,7 +340,7 @@ StudioTailoring::Result StudioTailoring::draw(float seconds) {
     if (ImGui::Button("Redo")) history(false);
     ImGui::EndDisabled();
     same();
-    ImGui::BeginDisabled(testing_ && !physical_);
+    ImGui::BeginDisabled(pattern.formed || (testing_ && !physical_));
     if (toggle_button(play?"Pause":"Simulate",play)) play=!play;
     same();
     if (ImGui::Button("Step")) {
@@ -345,7 +385,9 @@ StudioTailoring::Result StudioTailoring::draw(float seconds) {
             if (toggle_button("Baked poses",corrected())) {physical_=false;corrected_=true;retest(false);}
             same();
         }
-        if (toggle_button("Cloth",physical_)) {physical_=true;retest(false);} same();
+        ImGui::BeginDisabled(pattern.formed);
+        if (toggle_button("Cloth",physical_)) {physical_=true;retest(false);}
+        ImGui::EndDisabled();same();
         if (toggle_button("Weights",heat_)) {heat_=!heat_;strain_=thickness_map_=false;} same();
         ImGui::Checkbox("Mesh",&wire_);same();
         if (ImGui::Checkbox("Strain",&strain_) && strain_) heat_=thickness_map_=false;
@@ -386,6 +428,7 @@ StudioTailoring::Result StudioTailoring::draw(float seconds) {
     }
     }
     ImGui::Separator();
+    if (pattern.formed) play=false;
     if ((play && !cut_start_ && !moving_) || held_) {
         clock_=std::min(clock_+seconds*180.f,4.f);
         try {
@@ -460,10 +503,101 @@ StudioTailoring::Result StudioTailoring::draw(float seconds) {
 } // namespace nane
 
 namespace nane {
+const GarmentDetails& StudioTailoring::detail_mesh() {
+    if (refresh_details_) {
+        details_=has_details(pattern)?garment_details(pattern,sim.sheet(),sim.shell(),weights()):GarmentDetails{};
+        refresh_details_=false;
+    }
+    return details_;
+}
+void StudioTailoring::set_footwear(const Footwear& next) {
+    if (testing() || !has_footwear(pattern)) throw std::runtime_error("Choose a shoe in bind pose.");
+    auto cut=pattern;cut.footwear=next;
+    validate(cut);
+    remember();pattern.footwear=next;
+    refresh_atlas_=true;
+    commit(false);
+    if (!error.empty()) throw std::runtime_error(error);
+}
+void StudioTailoring::footwear_controls() {
+    auto& f=pattern.footwear;
+    const auto slider=[&](const char* name,auto& value,float low,float high,bool integer=false) {
+        float x=float(value);
+        const auto edit=studio::parameter(name,&x,low,high,integer?"%.0f":"%.1f");
+        if (edit.changed) {
+            remember();
+            x=std::isfinite(x)?std::clamp(x,low,high):float(value);
+            value=static_cast<std::remove_reference_t<decltype(value)>>(integer?std::round(x):x);
+            refresh_details_=true;
+        }
+        if (edit.finished && change_) commit(false);
+    };
+    const auto combo=[&](const char* name,Id& mode,const char* choices) {
+        int i=int(mode);
+        studio::property(name);
+        if (ImGui::Combo("##style",&i,choices)) {remember();mode=Id(i);commit(false);}
+    };
+    const auto color=[&](const char* name,V3& value) {
+        auto c=value;
+        if (ImGui::ColorEdit3(name,&c.x,ImGuiColorEditFlags_NoInputs)) {
+            remember();value=c;refresh_atlas_=true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit() && change_) commit(false);
+    };
+    if (ImGui::CollapsingHeader("Lacing",ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PushID("Lacing");
+        combo("Pattern",f.lacing,"None\0Criss-cross\0Straight bars\0");
+        if (f.lacing) {
+            slider("Eyelet pairs",f.pairs,2,12,true);
+            slider("Eyelet mm",f.eyelet,8,14);
+            slider("Spread mm",f.spread,24,64);
+            slider("Reach %",f.reach,55,100,true);
+            slider("Cord mm",f.cord,2,6);
+            bool tie=f.tie;
+            if (ImGui::Checkbox("Tied bow",&tie)) {remember();f.tie=tie;commit(false);}
+            color("Cord",f.lace);ImGui::SameLine();color("Hardware",f.metal);
+        }
+        ImGui::PopID();
+    }
+    if (ImGui::CollapsingHeader("Outsole tread",ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PushID("Outsole");
+        combo("Layout",f.tread,"Smooth\0Chevron\0Staggered blocks\0");
+        if (f.tread) {
+            slider("Lug rows",f.rows,5,18,true);
+            slider("Depth mm",f.depth,1,12);
+            slider("Gap mm",f.gap,2,8);
+            slider("Bevel mm",f.bevel,0,3);
+            color("Rubber",f.rubber);
+        }
+        ImGui::PopID();
+    }
+    slider("Cuff mm",f.cuff,0,44);
+    slider("Welt mm",f.welt,0,7);
+    bool compact=f.compact;
+    if (ImGui::Checkbox("Fewer segments",&compact)) {remember();f.compact=compact;commit(false);}
+    ImGui::SetItemTooltip("Reduce cord, eyelet and leather subdivisions. Use Spacing for the shell.");
+    const auto count=detail_mesh().faces.size();
+    ImGui::TextDisabled("%zu detail / %zu total triangles",count,count+sim.shell().faces.size());
+    const auto aim=[&](float pitch,float yaw) {
+        V3 lo(10),hi(-10);
+        for (Id i=0;i<sim.sheet().points.size();++i) {
+            if (pattern.panels[sim.sheet().points[i].panel].leg<=0) continue;
+            lo=glm::min(lo,sim.sheet().positions[i]);hi=glm::max(hi,sim.sheet().positions[i]);
+        }
+        if (lo.x<=hi.x) {
+            focus_=.5f*(lo+hi);
+            scale_=std::clamp(.8f*sim.body().height/std::max({hi.z-lo.z,hi.y-lo.y,.1f}),1.f,7.f);
+            pitch_=pitch;angle_=yaw;
+        }
+    };
+    if (ImGui::Button("View upper")) aim(.42f,.48f);
+    ImGui::SameLine();
+    if (ImGui::Button("View sole")) aim(-1.47f,0);
+}
 void StudioTailoring::inspector() {
     title("WARDROBE");
     for (Id i=0;i<slots.size();++i) {
-        if (i) same();
+        if (i && i!=3 && i!=5) same();
         ImGui::PushID(int(i));
         const std::string label=std::string(slots[i])+(find(outfit,i)?" *":"");
         if (toggle_button(label.c_str(),pattern.slot==i)) next_slot_=i;
@@ -489,6 +623,26 @@ void StudioTailoring::inspector() {
             if (ImGui::Checkbox("Include selected animation",&include_motion)) dirty=true;
             ImGui::SetItemTooltip("Save %s with the character. Cloth tracks are generated at export.",clip_.name.c_str());
         }
+    }
+    if (has_footwear(pattern)) footwear_controls();
+    if (pattern.block && !measures(*pattern.block).empty()) {
+        title("CUSTOM FIT");
+        ImGui::TextDisabled("Millimetres at 178 cm / scaled to body");
+        Id index=0;
+        for (auto m:measures(*pattern.block)) {
+            auto value=pattern.dimensions[index];
+            const auto edit=studio::parameter(m.label,&value,m.low,m.high,"%.1f");
+            if (edit.changed) {remember();pattern.dimensions[index]=value;}
+            if (edit.finished && change_) {
+                try {
+                    pattern=resize_accessory(change_->pattern,sim.body(),pattern.dimensions);
+                    commit(true,false);
+                } catch (const std::exception& e) {abort(e.what());}
+                return;
+            }
+            ++index;
+        }
+        if (pattern.formed) ImGui::TextWrapped("Shape held. Pull in 3D to sculpt. Test poses with baked weights.");
     }
     report_controls();
     ImGui::Separator();
@@ -552,13 +706,61 @@ void StudioTailoring::inspector() {
         }
     }
     auto& panel=pattern.panels[piece_];
+    if (pattern.slot>=3 && ImGui::SmallButton("Frame selected piece")) {
+        V3 lo(10),hi(-10);
+        for (Id i=0;i<sim.sheet().points.size();++i) if (sim.sheet().points[i].panel==piece_) {
+            lo=glm::min(lo,sim.sheet().positions[i]);hi=glm::max(hi,sim.sheet().positions[i]);
+        }
+        focus_=(lo+hi)*.5f;
+        scale_=std::clamp(.59f*sim.body().height/std::max({hi.x-lo.x,hi.y-lo.y,hi.z-lo.z,.1f}),1.f,7.f);
+    }
+    if (pattern.slot==3 || pattern.slot==4) {
+        bool formed=pattern.formed;
+        if (ImGui::Checkbox("Hold shape",&formed)) {
+            remember();pattern.formed=formed;
+            commit(true);return;
+        }
+        ImGui::SetItemTooltip("Keep the form under gravity and skin it to the rig. Turn off to drape loose fabric.");
+        if (pattern.slot==3 && formed) {
+            constexpr std::array labels{"Automatic","Left upper","Right upper","Left sole","Right sole"};
+            const int current=panel.leg?(panel.sole?3:1)+(sim.body().left_sign*panel.leg<0):0;
+            studio::property("Attachment");
+            if (ImGui::BeginCombo("##side",labels[current])) {
+                for (int i=0;i<int(labels.size());++i) if (ImGui::Selectable(labels[i],i==current)) {
+                    remember();
+                    if (!i || panel.sole!=(i>=3)) panel.forepart=0;
+                    panel.sole=i>=3;
+                    panel.leg=i?int(sim.body().left_sign)*(i%2?1:-1):0;
+                    commit(true);
+                    ImGui::EndCombo();
+                    return;
+                }
+                ImGui::EndCombo();
+            }
+            if (panel.leg && panel.guides.size()>=(panel.sole?4u:5u)) {
+                int side=panel.forepart+1;
+                studio::property("Toe quarter");
+                if (ImGui::Combo("##quarter",&side,"Front -X\0Rear / other\0Front +X\0")) {
+                    remember();panel.forepart=side-1;refresh_atlas_=true;commit(false);return;
+                }
+                ImGui::SetItemTooltip("Choose both sides on each foot. Front quarters run from the side to the centre toe seam.");
+            }
+        }
+    }
+    const auto edit_together=[&](Id i) {
+        if (all_fabric_ || piece_==i) return true;
+        const auto& other=pattern.panels[i];
+        return match_material_ && pattern.slot==3 && panel.leg && other.leg && panel.sole==other.sole;
+    };
     if (studio::section("Fabric")) {
         ImGui::Checkbox("Edit all panels",&all_fabric_);
+        if (pattern.slot==3 && !all_fabric_)
+            ImGui::Checkbox(panel.sole?"Both soles":"Both uppers",&match_material_);
         const auto apply=[&](auto edit) {
             remember();
             refresh_atlas_=true;
             for (Id i=0;i<pattern.panels.size();++i)
-                if (all_fabric_ || piece_==i) edit(pattern.panels[i].fabric);
+                if (edit_together(i)) edit(pattern.panels[i].fabric);
         };
         studio::property("Preset");
         if (ImGui::BeginCombo("##fabric","Choose fabric...")) {
@@ -646,12 +848,21 @@ void StudioTailoring::inspector() {
             remember();
             refresh_atlas_=true;
             for (Id i=0;i<pattern.panels.size();++i)
-                if (all_fabric_ || piece_==i) edit(pattern.panels[i]);
+                if (edit_together(i)) edit(pattern.panels[i]);
         };
         float width=panel.binding*1000;
         const auto edge=studio::parameter("Binding mm",&width,0,60,"%.1f");
         if (edge.changed) decorate([&](Panel& piece){piece.binding=width*.001f;});
         if (edge.finished) commit(false);
+        if (!panel.guides.empty()) {
+            float fringe=1000*panel.fringe;
+            const auto ends=studio::parameter("Fringe mm",&fringe,0,125,"%.0f");
+            if (ends.changed) {
+                decorate([&](Panel& piece){if (!piece.guides.empty()) piece.fringe=fringe*.001f;});
+                refresh_details_=true;
+            }
+            if (ends.finished) commit(false);
+        }
         studio::property("Thread");
         auto thread=panel.thread;
         if (ImGui::ColorEdit3("##Thread",&thread.x,ImGuiColorEditFlags_NoInputs|ImGuiColorEditFlags_NoLabel))
@@ -663,8 +874,9 @@ void StudioTailoring::inspector() {
             decorate([&](Panel& piece){piece.topstitch=seams;});commit(false);
         }
         studio::property("Details");
-        if (ImGui::BeginCombo("##details",finishes[panel.finish])) {
-            for (Id i=0;i<finishes.size();++i) if (ImGui::Selectable(finishes[i],i==panel.finish)) {
+        const auto label=[&](Id i){return i==9?(panel.hand?"Glove leather":"Shoe leather"):finishes[i];};
+        if (ImGui::BeginCombo("##details",label(panel.finish))) {
+            for (Id i=0;i<finishes.size();++i) if (ImGui::Selectable(label(i),i==panel.finish)) {
                 decorate([i](Panel& piece){piece.finish=i;});commit(false);
             }
             ImGui::EndCombo();
@@ -672,6 +884,18 @@ void StudioTailoring::inspector() {
         ImGui::SetItemTooltip("Surface stitching, hardware and pocket outlines in the fabric atlas.");
     }
     if (studio::section("Volume & cut")) {
+        if (!panel.guides.empty()) {
+            bool smooth=panel.curved,pressed=panel.pressed;
+            if (ImGui::Checkbox("Smooth guides",&smooth) ||
+                    (!pattern.formed && ImGui::Checkbox("Set folds from guides",&pressed))) {
+                remember();
+                for (Id i=0;i<pattern.panels.size();++i) if (edit_together(i) && !pattern.panels[i].guides.empty()) {
+                    pattern.panels[i].curved=smooth;
+                    pattern.panels[i].pressed=pressed;
+                }
+                commit(true,false);return;
+            }
+        }
         const auto change=studio::parameter(panel.sector>0?"Skirt sweep":"Hem width",&flare_,.5f,2.f,"%.2fx");
         if (change.finished) {
             remember();
@@ -719,6 +943,39 @@ void StudioTailoring::inspector() {
             bool arms=pattern.arm_space;
             if (ImGui::Checkbox("Make room for arms",&arms)) {remember();pattern.arm_space=arms;commit(false);}
             ImGui::SetItemTooltip("Adjust arm spread for the generated template idle, walk and run.");
+        }
+    }
+    if (pattern.formed && !panel.hand && panel.guides.empty() && ImGui::Button("Add shape sections")) {
+        remember();
+        V2 lo(4),hi(-4);
+        for (auto q:panel.rings.front()) {lo=glm::min(lo,q);hi=glm::max(hi,q);}
+        for (int j=0;j<5;++j) {
+            auto& g=panel.guides.emplace_back();
+            g.y=glm::mix(hi.y,lo.y,.25f*j);
+            g.left=lo.x;g.right=hi.x;
+            for (Id i=0;i<5;++i) g.arc[i]={glm::mix(lo.x,hi.x,.25f*i),g.y,0};
+        }
+        panel.wrap=0;
+        commit(true,false);
+        return;
+    }
+    if (pattern.formed && !panel.guides.empty() && studio::section("Shape sections",false)) {
+        station_=std::clamp(station_,0,int(panel.guides.size())-1);
+        studio::property("Section");
+        ImGui::SliderInt("##row",&station_,0,int(panel.guides.size())-1);
+        ImGui::TextWrapped("Edit the five guide points in local XYZ millimetres. Shared edges meet at their average.");
+        auto& row=panel.guides[station_];
+        for (Id i=0;i<row.arc.size();++i) {
+            ImGui::PushID(int(i));
+            auto xyz=row.arc[i]*1000.f;
+            studio::property(("Point "+std::to_string(i+1)).c_str());
+            if (ImGui::DragFloat3("##location",&xyz.x,.25f,-3999,3999,"%.1f",ImGuiSliderFlags_AlwaysClamp)) {
+                remember();
+                row.arc[i]=xyz*.001f;
+            }
+            const bool changed=ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::PopID();
+            if (changed) {commit(true,false);return;}
         }
     }
     if (studio::section("Placement",false)) {
@@ -1160,6 +1417,11 @@ void StudioTailoring::draw_fit(ImDrawList& d,V2 tl,V2 br,bool atlas,bool texture
     const auto uv=[&](const Face& f,Id i) {
         if (atlas) {
             if (f.cloth && texture) {
+                const Id count=Id(active().shell().positions.size());
+                if (i>=count) {
+                    const auto q=details_.vertices[i-count].uv;
+                    return V2(q.x,(1-q.y)*texel_*2048.f);
+                }
                 const auto source=active().shell().source[i];
                 const bool inner=i>=uv_.size() && (i<2*uv_.size() ||
                     pattern.panels[active().sheet().points[source].panel].fabric.fill>0);
@@ -1304,8 +1566,16 @@ void StudioTailoring::fitting(ImVec2 size) {
         const bool under=atlas && i<support_uv_.size();
         mannequin_.push_back(project(v.p,v.normal,under?V3(1):v.color));
     }
+    const auto support_base=Id(mannequin_.size());
+    if (atlas) for (const auto& v:support_details_.vertices) {
+        const auto x=deform(v.p,v.skin,fit.motion());
+        const auto n=deform(v.n,v.skin,fit.motion(),0);
+        mannequin_.push_back(project(x,n,V3(1)));
+    }
     const auto& shell=fit.shell();
-    fabric_.resize(shell.positions.size());
+    const auto& details=detail_mesh();
+    const Id first=Id(shell.positions.size());
+    fabric_.resize(first+details.vertices.size());
     occlusion_.resize(sheet.points.size());
     if (!analytical) shell.occlusion(sheet,occlusion_);
     for (Id k=0;k<shell.positions.size();++k) {
@@ -1319,8 +1589,26 @@ void StudioTailoring::fitting(ImVec2 size) {
         const float ao=analytical || inner?1.f:occlusion_[i].x;
         fabric_[k]=project(shell.positions[k],shell.normals[k],c*ao);
     }
+    for (Id j=0;j<details.vertices.size();++j) {
+        const auto& v=details.vertices[j];
+        auto p=v.p,n=v.n;
+        if (testing_) {
+            if (v.surface==TrimSurface::fringe)
+                p=shell.positions[v.source]+deform(p-sim.shell().positions[v.source],v.skin,fit.motion(),0);
+            else p=deform(p,v.skin,fit.motion());
+            n=deform(n,v.skin,fit.motion(),0);
+            if (glm::dot(n,n)>1.e-12f) n=glm::normalize(n);
+        }
+        const auto& f=pattern.footwear;
+        auto c=texture?V3(1):analytical?V3(.47f):
+            v.surface==TrimSurface::cord?f.lace:v.surface==TrimSurface::brass?f.metal:
+            v.surface==TrimSurface::rubber?f.rubber:pattern.panels[sheet.points[v.source].panel].fabric.color;
+        if (texture && v.surface==TrimSurface::brass)
+            c*=.76f+1.5f*std::pow(std::max(0.f,glm::dot(n,glm::normalize(light+eye))),14.f);
+        fabric_[first+j]=project(p,n,c);
+    }
     faces_.clear();
-    faces_.reserve(body.faces.size()+shell.faces.size()+support.faces.size());
+    faces_.reserve(body.faces.size()+shell.faces.size()+support.faces.size()+details.faces.size());
     float nearest=-1.e8f;
     std::optional<Id> under;
     V2 hit{};
@@ -1340,7 +1628,7 @@ void StudioTailoring::fitting(ImVec2 size) {
                 if (u>=0 && v>=0 && w>=0 && depth>nearest) {
                     nearest=depth;
                     if (cloth) {
-                        for (auto& j:t) j=shell.source[j];
+                        for (auto& j:t) j=j<first?shell.source[j]:details.vertices[j-first].source;
                         under=t[u>v?(u>w?0:2):(v>w?1:2)];
                         hit=sheet.points[t[0]].local*u+sheet.points[t[1]].local*v+sheet.points[t[2]].local*w;
                     }
@@ -1351,7 +1639,9 @@ void StudioTailoring::fitting(ImVec2 size) {
     };
     add(mannequin_,body.faces,false);
     add(mannequin_,support.faces,false,Id(body.vertices.size()));
+    if (atlas) add(mannequin_,support_details_.faces,false,support_base);
     add(fabric_,shell.faces,true);
+    add(fabric_,details.faces,true,first);
     draw_fit(d,tl,br,atlas,texture,Id(body.vertices.size()));
     if (report_) for (const auto id:report_->intersections)
         d.AddCircle(screen(fabric_[id].p),3.6f,IM_COL32(255,98,204,240),10,1.5f);

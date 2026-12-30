@@ -1,6 +1,7 @@
 #include "soma_animation.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <fstream>
 #include <memory>
@@ -65,6 +66,26 @@ void expect(bool ok) {
 bool valid(glm::quat q) {
     return std::abs(glm::dot(q, q) - 1.f) < .001f;
 }
+DiskFrame pack_frame(const DetailFrame& frame) {
+    DiskFrame data{};
+    for (std::size_t i = 0; i < frame.size(); ++i) {
+        const auto q = frame[i];
+        expect(valid(q));
+        data[4 * i] = q.x;
+        data[4 * i + 1] = q.y;
+        data[4 * i + 2] = q.z;
+        data[4 * i + 3] = q.w;
+    }
+    return data;
+}
+DetailFrame unpack_frame(const DiskFrame& data) {
+    DetailFrame frame{};
+    for (std::size_t i = 0; i < frame.size(); ++i) {
+        frame[i] = {data[4 * i + 3], data[4 * i], data[4 * i + 1], data[4 * i + 2]};
+        expect(valid(frame[i]));
+    }
+    return frame;
+}
 glm::quat basis(const CookedSkeletonAsset& rig, int b, int render_joint) {
     if (rig.bones[render_joint].name == joint_name(b)) return {1, 0, 0, 0};
     // GNM Body aligns the forearm, hand and all its descendants together.
@@ -117,30 +138,54 @@ std::vector<DetailFrame> read_detail(const std::filesystem::path& file) {
     for (auto& frame : frames) {
         stream.read(reinterpret_cast<char*>(xyzw.data()), sizeof(xyzw));
         expect(stream.good());
-        for (std::size_t i = 0; i < frame.size(); ++i) {
-            frame[i] = {xyzw[4 * i + 3], xyzw[4 * i], xyzw[4 * i + 1], xyzw[4 * i + 2]};
-            expect(valid(frame[i]));
-        }
+        frame = unpack_frame(xyzw);
     }
     return frames;
 }
 void write_detail(const std::filesystem::path& file, std::span<const DetailFrame> frames) {
     expect(frames.size() >= 2 && frames.size() <= max_frames);
     std::ofstream stream(file, std::ios::binary);
-    DiskFrame xyzw{};
     for (const auto& frame : frames) {
-        for (std::size_t i = 0; i < frame.size(); ++i) {
-            const auto q = frame[i];
-            expect(valid(q));
-            xyzw[4 * i] = q.x;
-            xyzw[4 * i + 1] = q.y;
-            xyzw[4 * i + 2] = q.z;
-            xyzw[4 * i + 3] = q.w;
-        }
+        const auto xyzw = pack_frame(frame);
         stream.write(reinterpret_cast<const char*>(xyzw.data()), sizeof(xyzw));
     }
     stream.close();
     if (!stream) throw std::runtime_error("Cannot write the SOMA-77 detail samples.");
+}
+
+// Preserve every f32 bit, including joints without a render bone. The Dev
+// importer accepts author-only documents but ignores loose .f32 payloads.
+std::string encode_detail_hex(std::span<const DetailFrame> frames) {
+    static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
+    expect(frames.size() >= 2 && frames.size() <= max_frames);
+    constexpr char digits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(frames.size() * 2 * sizeof(DiskFrame));
+    for (const auto& frame : frames) {
+        const auto bytes = std::bit_cast<std::array<unsigned char, sizeof(DiskFrame)>>(pack_frame(frame));
+        for (auto b : bytes) {
+            hex.push_back(digits[b >> 4]);
+            hex.push_back(digits[b & 15]);
+        }
+    }
+    return hex;
+}
+
+std::vector<DetailFrame> decode_detail_hex(std::string_view hex) {
+    constexpr auto stride = 2 * sizeof(DiskFrame);
+    expect(hex.size() >= 2 * stride && hex.size() <= max_frames * stride && hex.size() % stride == 0);
+    std::vector<DetailFrame> frames(hex.size() / stride);
+    for (auto& frame : frames) {
+        std::array<unsigned char, sizeof(DiskFrame)> bytes{};
+        for (auto& b : bytes) {
+            const int hi = contact_bits(hex[0]), lo = contact_bits(hex[1]);
+            expect(hi >= 0 && lo >= 0);
+            b = static_cast<unsigned char>((hi << 4) | lo);
+            hex.remove_prefix(2);
+        }
+        frame = unpack_frame(std::bit_cast<DiskFrame>(bytes));
+    }
+    return frames;
 }
 
 int detail_bone(const CookedSkeletonAsset& rig, int b) noexcept {

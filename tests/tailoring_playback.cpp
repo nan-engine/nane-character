@@ -52,7 +52,7 @@ struct PlaybackCheck {
         const auto motion=pose.active_skin_matrices().first(bind.bones);
         std::array<std::vector<V3>,slots.size()> surfaces;
         Json result=Json::array();
-        for (Id slot:{1u,0u,2u}) {
+        for (Id slot:fitting_order) {
             const auto* garment=find(garments,slot);
             if (!garment) continue;
             const auto& g=*garment;
@@ -62,12 +62,30 @@ struct PlaybackCheck {
             Simulation sim;
             sim.pose(bind,g,garments,clip_pose,1,false,active,motion,0,true);
             auto& shell=sim.shell_;
-            if (part->index_count!=shell.faces.size()*3) throw std::runtime_error("Shell index count mismatch.");
+            GarmentDetails details;
+            ClothShell rest;
+            if (has_details(g.pattern)) {
+                rest.build(g.pattern,g.sheet);
+                details=garment_details(g.pattern,g.sheet,rest,g.skin);
+            }
+            if (part->index_count!=(shell.faces.size()+details.faces.size())*3) throw std::runtime_error("Shell index count mismatch.");
             const auto offset=runtime.indices.at(part->first_index)-shell.faces.front()[0];
             auto cursor=part->first_index;
             for (auto tri:shell.faces) for (Id k:tri) if (runtime.indices.at(cursor++)!=offset+k)
                 throw std::runtime_error("Shell draw order changed.");
             const auto shift=V3(sim.motion_[0][3]-motion[0][3]);
+            const auto first=offset+Id(shell.positions.size());
+            for (auto tri:details.faces) for (Id k:tri) if (runtime.indices.at(cursor++)!=first+k)
+                throw std::runtime_error("Trim draw order changed.");
+            for (Id i=0;i<details.vertices.size();++i) {
+                const auto& v=details.vertices[i];
+                const auto q=palette.skin(first+i,runtime,pose)+shift;
+                const auto expected=v.surface==TrimSurface::fringe?
+                    shell.positions[v.source]+deform(v.p-rest.positions[v.source],v.skin,sim.motion_,0):
+                    deform(v.p,v.skin,sim.motion_);
+                if (!(glm::length(q-expected)<.0001f))
+                    throw std::runtime_error("Detached trim in saved pose.");
+            }
             const Id n=Id(sim.sheet_.points.size());
             float worst=0,seam=0,sum_error=0;
             for (Id i=0;i<shell.positions.size();++i) {

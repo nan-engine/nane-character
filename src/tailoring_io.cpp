@@ -183,11 +183,34 @@ void import_print(Fabric& f,const std::filesystem::path& path) {
     f.print=std::move(rgb);
     f.weave=5;
 }
+Json footwear_json(const Footwear& f) {
+    return {{"compact",f.compact},{"cuff",f.cuff},{"welt",f.welt},{"lacing",f.lacing},{"pairs",f.pairs},{"cord",f.cord},{"spread",f.spread},{"reach",f.reach},
+            {"eyelet",f.eyelet},{"tie",f.tie},{"lace",vec(f.lace)},{"metal",vec(f.metal)},
+            {"tread",f.tread},{"rows",f.rows},{"depth",f.depth},{"gap",f.gap},{"bevel",f.bevel},{"rubber",vec(f.rubber)}};
+}
+Footwear read_footwear(const Json& j) {
+    Footwear f;
+    f.compact=j.value("compact",false);
+    f.cuff=j.value("cuff",f.cuff);f.welt=j.value("welt",f.welt);
+    f.lacing=id(j.at("lacing"));f.pairs=id(j.at("pairs"));f.tread=id(j.at("tread"));f.rows=id(j.at("rows"));
+    j.at("cord").get_to(f.cord);j.at("spread").get_to(f.spread);j.at("reach").get_to(f.reach);
+    j.at("eyelet").get_to(f.eyelet);j.at("tie").get_to(f.tie);
+    j.at("depth").get_to(f.depth);j.at("gap").get_to(f.gap);j.at("bevel").get_to(f.bevel);
+    f.lace=xyz(j.at("lace"));f.metal=xyz(j.at("metal"));f.rubber=xyz(j.at("rubber"));
+    return f;
+}
 Json pattern_json(const Pattern& p) {
     Json doc{{"schema","nane.pattern"},{"version",1},{"slot",p.slot},{"height",p.height},{"spacing",p.spacing},
              {"panels",Json::array()},{"seams",Json::array()},{"pins",Json::array()}};
     doc["arm_space"]=p.arm_space;
-    if (p.block) doc["block"]=styles.at(*p.block);
+    if (p.formed) doc["formed"]=true;
+    if (p.block==9u || p.block==10u || std::ranges::any_of(p.panels,[](const Panel& q){return q.forepart!=0;}))
+        doc["footwear"]=footwear_json(p.footwear);
+    if (p.block) {
+        doc["block"]=styles.at(*p.block);
+        Id i=0;
+        for (auto m:measures(*p.block)) doc["dimensions"][m.key]=p.dimensions[i++];
+    }
     for (const auto& piece:p.panels) {
         Json rings=Json::array();
         for (auto& ring:piece.rings) {
@@ -201,6 +224,12 @@ Json pattern_json(const Pattern& p) {
             {"skirt_skin",piece.skirt_skin},
             {"back",piece.back},{"fabric",material(piece.fabric)}});
         auto& item=doc["panels"].back();
+        if (piece.hand) item["hand"]=piece.hand;
+        if (piece.pressed) item["pressed"]=true;
+        if (piece.curved) item["curved"]=true;
+        if (piece.fringe>0) item["fringe"]=piece.fringe;
+        if (piece.sole) item["sole"]=true;
+        if (piece.forepart) item["forepart"]=piece.forepart;
         if (piece.leg) item["leg"]=piece.leg;
         if (piece.arm) item["arm"]=piece.arm;
         if (piece.finish) item["finish"]=piece.finish;
@@ -223,7 +252,11 @@ Pattern read_pattern(const Json& doc) {
         const auto it=std::ranges::find(styles,doc.at("block").get<std::string>());
         check(it!=styles.end());
         p.block=Id(it-styles.begin());
+        Id i=0;
+        for (auto m:measures(*p.block)) p.dimensions[i++]=doc.at("dimensions").at(m.key).get<float>();
     }
+    p.formed=doc.value("formed",false);
+    if (doc.contains("footwear")) p.footwear=read_footwear(doc.at("footwear"));
     p.arm_space=doc.value("arm_space",false);
     doc.at("height").get_to(p.height);
     doc.at("spacing").get_to(p.spacing);
@@ -241,6 +274,16 @@ Pattern read_pattern(const Json& doc) {
         if (j.contains("thread")) piece.thread=xyz(j.at("thread"));
         piece.topstitch=j.value("topstitch",false);
         piece.skirt_skin=j.value("skirt_skin",piece.sector>0);
+        piece.pressed=j.value("pressed",false);
+        piece.curved=j.value("curved",false);
+        piece.fringe=j.value("fringe",0.f);
+        piece.sole=j.value("sole",false);
+        piece.forepart=j.value("forepart",0);
+        if (j.contains("hand")) {
+            const auto& hand=j.at("hand");
+            check(hand.is_number_integer() && (hand==1 || hand==-1));
+            piece.hand=hand.get<int>();
+        }
         if (j.contains("arm")) {
             const auto& arm=j.at("arm");
             check(arm.is_number_integer() && arm>=-1 && arm<=1);
@@ -271,6 +314,12 @@ Pattern read_pattern(const Json& doc) {
             for (const auto& v:r) loop.push_back(xy(v));
         }
         p.panels.push_back(std::move(piece));
+    }
+    // Earlier measured cuts stored the same eight quarters per last without semantic tags.
+    if (!doc.contains("footwear") && (p.block==9u || p.block==10u) && p.formed && p.panels.size()==16) {
+        for (Id i=0;i<16;++i) if ((i&2) && p.panels[i].guides.size()==((i&1)?4u:5u))
+            p.panels[i].forepart=(i&4)?1:-1;
+        if (p.block==9u) {p.footwear.pairs=5;p.footwear.tread=2;p.footwear.depth=3;p.footwear.cuff=12;}
     }
     array(doc.at("seams"),512);
     for (auto& j:doc.at("seams")) p.seams.push_back({edge(j.at("a")),edge(j.at("b")),j.at("reverse").get<bool>()});

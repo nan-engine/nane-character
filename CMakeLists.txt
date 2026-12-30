@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
-project(character_studio VERSION 0.1.4 LANGUAGES C CXX)
+project(character_studio VERSION 0.1.5 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(NaneTools CONFIG REQUIRED)
+if(NOT EXISTS "${NaneTools_DIR}/../include/binary_store.hpp")
+    message(FATAL_ERROR "Character Studio requires NaneTools with Dev binary store support. See docs/GROOM.md for the SDK export command.")
+endif()
 if(NOT EXISTS "${NaneTools_DIR}/../include/hair_rendering.hpp" OR
    NOT EXISTS "${NaneTools_DIR}/../runtime/shaders/tressfx.comp.spv" OR
    NOT EXISTS "${NaneTools_DIR}/../runtime/shaders/tressfx.vert.spv" OR
@@ -50,6 +53,7 @@ add_library(character_studio_authoring STATIC
     src/character_gnm_head.cpp
     src/character_blender_hair.cpp
     src/character_package.cpp
+    src/dev_character_store.cpp
     src/imported_character.cpp
     src/imported_publication.cpp
     src/character_paint_projection.cpp
@@ -59,6 +63,7 @@ add_library(character_studio_authoring STATIC
     src/character_wardrobe_textures.cpp
     src/tailoring_pattern.cpp
     src/tailoring_drafts.cpp
+    src/tailoring_footwear.cpp
     src/tailoring_grading.cpp
     src/tailoring_pose.cpp
     src/tailoring_shapes.cpp
@@ -157,6 +162,9 @@ if(BUILD_TESTING)
     add_test(NAME nane_character_motion_tests
         COMMAND "${worker_dir}/python/python.exe" -I -B -X utf8
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/motion_workflow.py" "${worker_dir}")
+    add_test(NAME nane_character_gemx_tests
+        COMMAND "${worker_dir}/python/python.exe" -I -B -X utf8
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/gemx_offline.py" "${worker_dir}")
     add_test(NAME nane_character_face_tests
         COMMAND "${worker_dir}/python/python.exe" -I -B -X utf8
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/face_workflow.py" "${worker_dir}")

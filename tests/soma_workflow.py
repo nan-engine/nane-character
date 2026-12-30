@@ -45,9 +45,11 @@ def fixture(project, take):
     return dest / 'take.naneanim'
 
 
-def run(exe, project, commands, screenshot=None):
+def run(exe, project, commands, screenshot=None, *, character=None):
     calls = [('soma_animation', c) if isinstance(c, dict) else c for c in commands]
     args = [exe, '--project', project, '--offline', '--validation', '--animations', '--mcp-stdio']
+    if character:
+        args.extend(['--character', character])
     if screenshot:
         args.extend(['--screenshot', screenshot, '--width', '1440', '--height', '900'])
     else:

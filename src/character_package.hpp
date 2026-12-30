@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -133,6 +134,10 @@ enum class CharacterPaintTarget : std::uint8_t {
     cloth_upper = 4U,
     cloth_lower = 5U,
     cloth_outer = 6U,
+    cloth_footwear = 7U,
+    cloth_headwear = 8U,
+    cloth_gloves = 9U,
+    cloth_neckwear = 10U,
 };
 
 [[nodiscard]] std::string_view to_token(CharacterPaintTarget target) noexcept;
@@ -358,10 +363,14 @@ struct CharacterMorphControl {
     bool pinned{};
 };
 
+struct ArchivedPortrait;
 struct CharacterPackage {
     std::uint32_t version = character_package_version;
     // Resolved on load. A linked head is a source component of the normal character.
     std::filesystem::path gnm_head{};
+    // Background preview copies and the document share the extracted portrait
+    // until the last in-flight cook retires. No access in the render loop.
+    std::shared_ptr<const ArchivedPortrait> portrait_source;
     // Saved facial performances included in the next game export.
     std::vector<std::filesystem::path> face_takes{};
     bool gnm_knit_collar{true};
